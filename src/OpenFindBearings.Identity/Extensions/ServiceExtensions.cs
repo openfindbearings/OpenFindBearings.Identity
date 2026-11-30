@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -56,6 +56,14 @@ namespace OpenFindBearings.Identity.Extensions
                 options.AddPolicy("IdentitySystemAdmin", policy => policy
                     .RequireRole("SuperAdmin", "Admin")
                     .RequireClaim("tenant_id", TenantConstants.SystemTenantId.ToString()));
+
+                // 改动说明（2026-11-30 B）：/api/users 由匿名改为服务间鉴权——
+                // 只有持有 api:internal scope 的 business-api-client 凭证可调用
+                options.AddPolicy("BusinessApiClient", policy => policy
+                    .RequireAuthenticatedUser()
+                    .RequireAssertion(ctx =>
+                        string.Equals(ctx.User.FindFirst("client_id")?.Value, "business-api-client", StringComparison.Ordinal)
+                        && ctx.User.HasScope("api:internal")));
             });
 
             return services;
@@ -163,7 +171,8 @@ namespace OpenFindBearings.Identity.Extensions
                     options.SetIssuer(configuration["OpenIddict:Issuer"] ?? "https://localhost:7201");
 
                     // supported scopes.
-                    options.RegisterScopes(Scopes.OpenId, Scopes.Email, Scopes.Profile, Scopes.Roles, Scopes.Phone, Scopes.Address);
+                    // 改动说明（2026-11-30 B）：服务间调用专用 scope，仅机密客户端 business-api-client 可用
+            options.RegisterScopes(Scopes.OpenId, Scopes.Email, Scopes.Profile, Scopes.Roles, Scopes.Phone, Scopes.Address, "api:internal");
 
                     // 配置令牌的有效期
                     options.SetAccessTokenLifetime(TimeSpan.FromMinutes(10))        // A. 访问令牌有效期（改动：5→10 分钟，10 分钟体感不长、减少刷新频率）

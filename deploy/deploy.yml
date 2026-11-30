@@ -141,6 +141,11 @@ metadata:
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
     acme.cert-manager.io/http01-edit-in-place: "true" 
     nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    # /api/* 为集群内服务间接口，不经公网
+    nginx.ingress.kubernetes.io/server-snippet: |
+      location ~ ^/api/ {
+        return 403;
+      }
 spec:
   ingressClassName: nginx
   tls:

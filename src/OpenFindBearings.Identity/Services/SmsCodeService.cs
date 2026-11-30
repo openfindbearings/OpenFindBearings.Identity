@@ -1,4 +1,4 @@
-﻿using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Configuration;
 using OpenFindBearings.Identity.Data.Repositories.Interfaces;
 using OpenFindBearings.Identity.Services.Interfaces;
 
@@ -35,6 +35,15 @@ namespace OpenFindBearings.Identity.Services
                 return false;
             }
 
+            // 改动说明（2026-11-29 I-6）：补单手机号每日上限，防短信轰炸/成本滥用
+            const int DailyLimit = 5;
+            var todayCount = await _smsCodeRepo.GetTodaySendCountAsync(phoneNumber, ct);
+            if (todayCount >= DailyLimit)
+            {
+                _logger.LogWarning("验证码发送超出当日上限: Phone={Phone}, Type={Type}, Count={Count}", phoneNumber, type, todayCount);
+                return false;
+            }
+
             // 默认关闭：未显式开启 DevMode 时走"随机码 + 待接入真实通道"，生产不误发固定码
             var devMode = _configuration.GetValue<bool?>("Sms:DevMode") ?? false;
             string code;
@@ -59,9 +68,10 @@ namespace OpenFindBearings.Identity.Services
             }
             else
             {
-                // TODO: 接入真实短信通道 ISmsSender 前不发送，仅落库以支持流程联调与回归
-                _logger.LogWarning("未配置真实短信通道，验证码仅落库未外发: Phone={Phone}, Type={Type}",
-                    phoneNumber, type);
+                // 改动说明（2026-11-29 I-6）：未接真实通道时此前仍返回成功，接口显示"已发送"但用户永远收不到；
+                // 现改为失败，由调用方如实提示（接入 ISmsSender 后替换本分支）
+                _logger.LogError("短信通道未接入，验证码无法下发: Phone={Phone}, Type={Type}", phoneNumber, type);
+                return false;
             }
 
             return true;

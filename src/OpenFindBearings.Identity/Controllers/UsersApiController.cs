@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using OpenFindBearings.Identity.Services.Interfaces;
+using OpenIddict.Validation.AspNetCore;
 
 namespace OpenFindBearings.Identity.Controllers
 {
@@ -14,7 +15,9 @@ namespace OpenFindBearings.Identity.Controllers
     /// </summary>
     [ApiController]
     [Route("api/users")]
-    [AllowAnonymous]
+    // 改动说明（2026-11-30 B）：原 AllowAnonymous + ingress path:/ 意味着任何人可枚举用户并注销任意账号；
+    // 改为仅 business-api-client（client_credentials + api:internal）可调用
+    [Authorize(AuthenticationSchemes = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme, Policy = "BusinessApiClient")]
     public class UsersApiController : Controller
     {
         private readonly IUserService _userService;

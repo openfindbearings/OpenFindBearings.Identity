@@ -1,8 +1,8 @@
 # OpenFindBearings.Identity 认证中心设计文档
 
-**版本：** v2.22.1
-**日期：** 2026-11-19
-**状态：** 文档与代码同步（启动自检补齐：迁移类型缺 [DbContext] 告警）
+**版本：** v2.24.0
+**日期：** 2026-11-30
+**状态：** 文档与代码同步（后台账号标记 / 手机号归一 / 服务间鉴权）
 
 ---
 
@@ -10,6 +10,8 @@
 
 | 版本 | 日期 | 变更说明 |
 |------|------|----------|
+| v2.24.0 | 2026-11-30 | **后台账号标记 + 手机号归一 + /api/users 服务间鉴权**：新增 IsBackendUser 并纳入渠道隔离；手机号统一 E.164（含回填与唯一索引）；business-api-client（client_credentials + api:internal）；login-methods 清理 |
+| v2.23.0 | 2026-11-29 | **渠道隔离与审计脱敏**：mobile-client 拒绝后台角色（password/sms/授权码兑换）、审计敏感字段脱敏与独立 scope、审计与系统配置控制器改 IdentitySystemAdmin、刷新与 userinfo 按 scope 下发、短信 type 白名单+日限 |
 | v2.22.1 | 2026-11-19 | **启动自检补齐**：`Program.cs` 启动时反射扫描本程序集内 `Migration` 子类，凡继承链上缺 `[DbContext]` 特性的（EF Core 的 `MigrationsAssembly` 会静默忽略、迁移不执行且无任何报错）记 `LogWarning` 列出类型名。与 API 项目同款兜底，自检失败不阻断启动 |
 | v2.21.1 | 2026-11-10 | 登录锁定修正：① `RecordFailedLogin` 锁定过期后先清零再计本次失败（原实现锁到期仍保留计数，再错一次即重锁 15 分钟，形成"越试越锁"循环）；② 仍在锁定窗口内不再累计、不续期；③ 密码/短信授权在 `CheckCanLoginAsync` 为 false 时不再记失败（原会给锁定续期）；④ 管理台登录页区分「已删除 / 已禁用 / 临时锁定（含剩余分钟数）」三态提示，替代统一的"账户不可用" |
 | v2.22.0 | 2026-11-19 | **种子数据加固（本地/全新库可直接启动）**：① 迁移从 `SeedData.SeedAsync` 上移到 `Program.cs` 启动块并直接 await，失败即启动失败（原被种子阶段 try/catch 吞掉，残库照常服务）；② 租户按固定 Id、角色按名称、用户按 Id 或「用户名+租户」逐个 ensure，不再"存在任意数据即整体跳过"；③ 五个演示/测试账号（zhangsan/lisi/wangwu/lockeduser/testuser）只在 Development 创建，生产库不再出现已知密码的测试用户；④ 两个管理员账号改为读 `Security:InitialUserPassword` 作为初始密码，与后台首次登录改密口径一致；⑤ 用户-角色关联改为 `IsInRoleAsync` 判重后追加；⑥ 删除 `sync-client` 种子、README 与文档条目：开源版不提供同步服务，原客户端的固定密钥曾随源码公开，部署方如需 M2M 客户端应自行注册并从密钥系统注入 |

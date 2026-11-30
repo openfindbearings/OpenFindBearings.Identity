@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using OpenFindBearings.Identity.Models.DTOs;
 using OpenFindBearings.Identity.Models.DTOs.SystemConfig;
@@ -14,7 +14,8 @@ namespace OpenFindBearings.Identity.Controllers
     /// </summary>
     [Route("api/[controller]")]
     [ApiController]
-    [Authorize(AuthenticationSchemes = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme, Roles = "SuperAdmin,Admin")]
+    // 改动说明（2026-11-29 I-4 租户守卫）：系统配置属平台级，业务租户管理员不得改写
+    [Authorize(AuthenticationSchemes = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme, Policy = "IdentitySystemAdmin")]
     public class SystemConfigController : ControllerBase
     {
         private readonly ISystemConfigService _configService;

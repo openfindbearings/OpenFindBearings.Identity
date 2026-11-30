@@ -1,5 +1,8 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
 using OpenFindBearings.Identity.Data;
 using OpenFindBearings.Identity.Data.Repositories.Interfaces;
 using OpenFindBearings.Identity.Models.Entities;
@@ -14,14 +17,21 @@ namespace OpenFindBearings.Identity.Middleware
     {
         private readonly RequestDelegate _next;
         private readonly ILogger<AuditLogMiddleware> _logger;
+        private readonly IServiceScopeFactory _scopeFactory;
 
-        public AuditLogMiddleware(RequestDelegate next, ILogger<AuditLogMiddleware> logger)
+        public AuditLogMiddleware(RequestDelegate next, ILogger<AuditLogMiddleware> logger, IServiceScopeFactory scopeFactory)
         {
             _next = next;
             _logger = logger;
+            _scopeFactory = scopeFactory;
         }
 
-        public async Task InvokeAsync(HttpContext context, IAuditLogRepository repository, ApplicationDbContext dbContext)
+        /// <summary>
+        /// 请求审计（2026-11-29 I-3）：请求体先做敏感字段脱敏，写库改用独立 scope 的 DbContext。
+        /// 原实现把 JSON 原文（含 password/newPassword/verifyCode）直接入库，并复用请求作用域上下文，
+        /// 可能与控制器未提交的实体一起 SaveChanges。
+        /// </summary>
+        public async Task InvokeAsync(HttpContext context)
         {
             var method = context.Request.Method;
             var path = context.Request.Path.Value ?? "";
@@ -64,7 +74,7 @@ namespace OpenFindBearings.Identity.Middleware
                         action: MapAction(method, path, statusCode),
                         resourceType: ExtractEntityType(path),
                         resourceId: ExtractEntityId(path),
-                        details: requestBody,
+                        details: MaskSensitiveFields(requestBody),
                         success: success,
                         failureReason: success ? null : $"HTTP {statusCode}",
                         clientId: context.User.FindFirst("client_id")?.Value,
@@ -75,8 +85,11 @@ namespace OpenFindBearings.Identity.Middleware
                         statusCode: statusCode,
                         durationMs: sw.ElapsedMilliseconds);
 
-                    await repository.AddAsync(log, context.RequestAborted);
-                    await dbContext.SaveChangesAsync(context.RequestAborted);
+                    using var scope = _scopeFactory.CreateScope();
+                    var repository = scope.ServiceProvider.GetRequiredService<IAuditLogRepository>();
+                    var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                    await repository.AddAsync(log, CancellationToken.None);
+                    await dbContext.SaveChangesAsync(CancellationToken.None);
                 }
                 catch (Exception ex)
                 {
@@ -85,6 +98,60 @@ namespace OpenFindBearings.Identity.Middleware
             }
         }
 
+        /// <summary>需要脱敏的 JSON 字段（大小写不敏感）</summary>
+        private static readonly HashSet<string> SensitiveFields = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "password", "newPassword", "confirmPassword", "currentPassword",
+            "oldPassword", "verifyCode", "code", "clientSecret", "client_secret", "secret"
+        };
+
+        /// <summary>
+        /// 对 JSON 请求体做字段级脱敏（2026-11-29 I-3）：命中敏感键的值替换为 ***。
+        /// 非 JSON 或解析失败时原样返回（审计仍可用，只是不脱敏）。
+        /// </summary>
+        private static string? MaskSensitiveFields(string? body)
+        {
+            if (string.IsNullOrWhiteSpace(body))
+                return body;
+
+            try
+            {
+                var node = JsonNode.Parse(body);
+                MaskNode(node);
+                return node?.ToJsonString();
+            }
+            catch (JsonException)
+            {
+                return body;
+            }
+        }
+
+        /// <summary>递归遍历 JSON 节点，敏感键值替换</summary>
+        private static void MaskNode(JsonNode? node)
+        {
+            switch (node)
+            {
+                case JsonObject obj:
+                    foreach (var key in obj.Select(kv => kv.Key).ToList())
+                    {
+                        if (SensitiveFields.Contains(key))
+                        {
+                            obj[key] = "***";
+                        }
+                        else
+                        {
+                            MaskNode(obj[key]);
+                        }
+                    }
+                    break;
+                case JsonArray array:
+                    foreach (var item in array)
+                    {
+                        MaskNode(item);
+                    }
+                    break;
+            }
+        }
         private static bool ShouldSkip(string method, string path)
         {
             if (method == "GET" || method == "HEAD" || method == "OPTIONS")

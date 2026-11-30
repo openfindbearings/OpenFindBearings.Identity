@@ -1,4 +1,4 @@
-﻿using OpenFindBearings.Identity.Models.DTOs;
+using OpenFindBearings.Identity.Models.DTOs;
 using OpenFindBearings.Identity.Models.DTOs.User;
 using OpenFindBearings.Identity.Models.Enums;
 
@@ -77,6 +77,12 @@ namespace OpenFindBearings.Identity.Services.Interfaces
         /// 恢复软删除的用户
         /// </summary>
         Task<ServiceResult> RestoreAsync(Guid id, CancellationToken ct = default);
+
+        /// <summary>
+        /// 标记为后台账号（2026-11-30）：管理端建号后调用，移动端将拒绝该账号登录。
+        /// 与业务 RBAC 无关，仅表达「这个账号属于后台体系」。
+        /// </summary>
+        Task<ServiceResult> MarkBackendUserAsync(Guid id, CancellationToken ct = default);
 
         /// <summary>
         /// 彻底删除用户（物理删除，不可恢复，仅限已软删除用户）

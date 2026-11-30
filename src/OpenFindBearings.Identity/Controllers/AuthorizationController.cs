@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore;
+using Microsoft.AspNetCore;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
@@ -330,6 +330,14 @@ namespace OpenFindBearings.Identity.Controllers
                 }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
             }
 
+            // 改动说明（2026-11-29 I-1 渠道隔离）：授权码兑换同样校验渠道——
+            // 后台账号不得通过 mobile-client 换出 api:mobile 令牌（Admin 走 admin_client）
+            if (await IsStaffAccountAsync(user.Id) && IsMobileClient(request))
+            {
+                _logger.LogWarning("SMS模式: 后台账号尝试通过移动端登录，已拒绝 UserId={UserId}", user.Id);
+                return InvalidGrant("The account is not available.");
+            }
+
             // 获取用户角色和声明
             var roles = await _userService.GetRolesAsync(user.Id);
             var claims = await _userService.GetClaimsAsync(user.Id);
@@ -520,6 +528,15 @@ namespace OpenFindBearings.Identity.Controllers
                     [OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.InvalidGrant,
                     [OpenIddictServerAspNetCoreConstants.Properties.ErrorDescription] = "The username/password couple is invalid."
                 }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+            }
+
+            // 改动说明（2026-11-29 I-1 渠道隔离）：mobile-client 只服务 C 端手机号用户；
+            // 后台管理员账号（Admin/SuperAdmin）只能走 admin_client 的授权码流程，
+            // 否则后台默认密码/短信码都能从 App 换到 api:mobile 令牌，绕过首登改密守卫
+            if (await IsStaffAccountAsync(user.Id) && IsMobileClient(request))
+            {
+                _logger.LogWarning("密码模式: 后台账号尝试通过移动端登录，已拒绝 UserId={UserId}", user.Id);
+                return InvalidGrant("The account is not available.");
             }
 
             // 记录登录成功
@@ -735,8 +752,14 @@ namespace OpenFindBearings.Identity.Controllers
                     identity.SetClaim("device_id", originalDeviceId);
             }
 
-            // 设置作用域
+            // 设置作用域（改动说明 2026-11-29 I-5）：刷新请求通常不携带 scope，
+            // 原实现用 request.GetScopes() 得到空集合，刷新后新 access token 丢失 scope/aud，
+            // 依赖 scope 的下游接口随即 403。改为缺省时从原授权 principal 恢复
             var scopes = request.GetScopes().ToList();
+            if (scopes.Count == 0 && result?.Principal != null)
+            {
+                scopes = result.Principal.GetScopes().ToList();
+            }
             identity.SetScopes(scopes);
             identity.SetResources(await GetScopeResourcesAsync(scopes));
             identity.SetDestinations(GetDestinations);
@@ -776,8 +799,19 @@ namespace OpenFindBearings.Identity.Controllers
                 }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
             }
 
+            // 2026-11-30 手机号治理：登录与发码使用同一归一结果，避免 +86 与裸号分裂成两个账号
+            if (!Helpers.PhoneNumberHelper.TryNormalize(phone, out var normalizedPhone))
+            {
+                _logger.LogWarning("SMS模式: 手机号格式非法 Phone={Phone}", phone);
+                return Forbid(new AuthenticationProperties(new Dictionary<string, string?>
+                {
+                    [OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.InvalidGrant,
+                    [OpenIddictServerAspNetCoreConstants.Properties.ErrorDescription] = "Invalid phone or code."
+                }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+            }
+
             // 验证验证码
-            var isValid = await _smsCodeService.ValidateAsync(phone, code, SmsCodeTypeConstants.Login);
+            var isValid = await _smsCodeService.ValidateAsync(normalizedPhone, code, SmsCodeTypeConstants.Login);
             if (!isValid)
             {
                 _logger.LogWarning("SMS模式: 验证码无效 Phone={Phone}", phone);
@@ -801,17 +835,17 @@ namespace OpenFindBearings.Identity.Controllers
             }
 
             // 查找或创建用户
-            var userDto = await _userService.GetByPhoneNumberAsync(phone, tenantInfo.TenantId.Value);
+            var userDto = await _userService.GetByPhoneNumberAsync(normalizedPhone, tenantInfo.TenantId.Value);
             OidcUser user;
 
             if (userDto == null)
             {
                 user = OidcUser.Create(
-                    userName: phone,
+                    userName: normalizedPhone,
                     email: null,
                     tenantId: tenantInfo.TenantId,
-                    phoneNumber: phone,
-                    name: phone
+                    phoneNumber: normalizedPhone,
+                    name: normalizedPhone
                 );
 
                 var createResult = await _userManager.CreateAsync(user);
@@ -853,6 +887,14 @@ namespace OpenFindBearings.Identity.Controllers
                     [OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.InvalidGrant,
                     [OpenIddictServerAspNetCoreConstants.Properties.ErrorDescription] = "The account is not available."
                 }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+            }
+
+            // 改动说明（2026-11-29 I-1 渠道隔离）：短信登录只服务 C 端手机号账号；
+            // 后台账号即使绑了手机号也不能从 App 登录，避免绕过首登改密守卫
+            if (await IsStaffAccountAsync(user.Id) && IsMobileClient(request))
+            {
+                _logger.LogWarning("SMS模式: 后台账号尝试通过移动端登录，已拒绝 UserId={UserId}", user.Id);
+                return InvalidGrant("The account is not available.");
             }
 
             await _userService.RecordLoginSuccessAsync(user.Id, HttpContext.Connection.RemoteIpAddress?.ToString());
@@ -947,9 +989,11 @@ namespace OpenFindBearings.Identity.Controllers
                 [Claims.Name] = user.Name ?? user.UserName
             };
 
-            if (!string.IsNullOrEmpty(user.Email))
+            // 改动说明（2026-11-29 I-5）：email/phone 属敏感声明，仅在对应 scope 授权时下发，
+            // 原实现只对 email_verified 做了 scope 判断，值本身无条件返回
+            if (User.HasScope(Scopes.Email) && !string.IsNullOrEmpty(user.Email))
                 claims[Claims.Email] = user.Email;
-            if (!string.IsNullOrEmpty(user.PhoneNumber))
+            if (User.HasScope(Scopes.Phone) && !string.IsNullOrEmpty(user.PhoneNumber))
                 claims["phone_number"] = user.PhoneNumber;
 
             // 从 access_token 中读取 tenant_id，确保与用户实际 TenantId 一致
@@ -1139,6 +1183,45 @@ namespace OpenFindBearings.Identity.Controllers
 
         return null;
     }
+
+    #endregion
+
+    #region 渠道隔离（2026-11-29 I-1）
+
+    /// <summary>
+    /// 后台账号判定：Admin/SuperAdmin 属平台管理侧，只能走 admin_client 授权码流程。
+    /// 移动端（mobile-client）的 password/sms grant 登录到这类账号一律拒绝。
+    /// </summary>
+    private async Task<bool> IsStaffAccountAsync(Guid userId)
+    {
+        // 改动说明（2026-11-30 方案 A）：除认证层角色外，还看建号时打的 IsBackendUser 标记——
+        // 业务管理员/运营/审核由 Admin 面板建号，认证层角色是 User，仅靠角色会漏拦
+        if (await IsBackendUserFlagSetAsync(userId))
+            return true;
+
+        var roles = await _userService.GetRolesAsync(userId);
+        return roles.Any(r => string.Equals(r, "Admin", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(r, "SuperAdmin", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>读取后台账号标记（UserDto 未暴露该字段，走 UserManager 取实体）</summary>
+    private async Task<bool> IsBackendUserFlagSetAsync(Guid userId)
+    {
+        var user = await _userManager.FindByIdAsync(userId.ToString());
+        return user?.IsBackendUser == true;
+    }
+
+    /// <summary>请求是否来自移动端公开客户端</summary>
+    private static bool IsMobileClient(OpenIddictRequest request)
+        => string.Equals(request.ClientId, "mobile-client", StringComparison.Ordinal);
+
+    /// <summary>统一返回 invalid_grant（不暴露具体拒绝原因，避免账号类型探测）</summary>
+    private IActionResult InvalidGrant(string description)
+        => Forbid(new AuthenticationProperties(new Dictionary<string, string?>
+        {
+            [OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.InvalidGrant,
+            [OpenIddictServerAspNetCoreConstants.Properties.ErrorDescription] = description
+        }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
 
     #endregion
 }
