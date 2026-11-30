@@ -37,6 +37,20 @@ namespace OpenFindBearings.Identity.Controllers
                 return ApiResponseHelper.BadRequest<object>(this, "手机号格式不正确");
             }
 
+            // 改动说明（2026-11-29 I-6）：type 原样透传且无白名单，攻击者换 type 即绕过"同号同类型 60 秒"限制；
+            // 限定为实体定义的四类用途
+            var allowedTypes = new[]
+            {
+                SmsCodeTypeConstants.Login,
+                SmsCodeTypeConstants.Register,
+                SmsCodeTypeConstants.Bind,
+                SmsCodeTypeConstants.ResetPassword
+            };
+            if (!allowedTypes.Contains(request.Type))
+            {
+                return ApiResponseHelper.BadRequest<object>(this, "验证码类型无效");
+            }
+
             var success = await _smsCodeService.SendAsync(request.Phone, request.Type);
             if (!success)
             {

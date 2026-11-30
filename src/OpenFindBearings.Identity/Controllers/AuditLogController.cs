@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using OpenFindBearings.Identity.Models.DTOs;
 using OpenFindBearings.Identity.Models.DTOs.AuditLog;
@@ -14,7 +14,9 @@ namespace OpenFindBearings.Identity.Controllers
     /// </summary>
     [Route("api/[controller]")]
     [ApiController]
-    [Authorize(AuthenticationSchemes = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme, Roles = "SuperAdmin,Admin")]
+    // 改动说明（2026-11-29 I-4 租户守卫）：原只校验角色，种子给业务租户管理员也发了 SuperAdmin/Admin，
+// 导致业务管理员可读全平台审计（含请求体）；改为 IdentitySystemAdmin（角色 + system 租户声明）
+    [Authorize(AuthenticationSchemes = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme, Policy = "IdentitySystemAdmin")]
     public class AuditLogController : ControllerBase
     {
         private readonly IAuditLogService _auditLogService;
