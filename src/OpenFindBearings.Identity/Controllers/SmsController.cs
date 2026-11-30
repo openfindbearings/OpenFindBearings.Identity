@@ -4,6 +4,7 @@ using OpenFindBearings.Identity.Constants;
 using OpenFindBearings.Identity.Extensions;
 using OpenFindBearings.Identity.Helpers;
 using OpenFindBearings.Identity.Models.Requests;
+using OpenFindBearings.Identity.Models.Responses;
 using OpenFindBearings.Identity.Services.Interfaces;
 
 namespace OpenFindBearings.Identity.Controllers
@@ -25,7 +26,10 @@ namespace OpenFindBearings.Identity.Controllers
 
         [HttpPost("send-code")]
         [AllowAnonymous]
-        public async Task<ActionResult<object>> SendCode([FromBody] SendSmsCodeRequest request)
+        // 改动说明（2026-11-30）：返回类型改为 ActionResult<ApiResponse<object>>——原 ActionResult<object>
+        // 会把 helper 返回的 ActionResult 当成普通对象装箱，MVC 直接序列化 {result,value}、
+        // 状态码恒 200，导致"每日上限/发送过频"的 400 与提示文案全部丢失（客户端误以为已发送）
+        public async Task<ActionResult<ApiResponse<object>>> SendCode([FromBody] SendSmsCodeRequest request)
         {
             if (!ModelState.IsValid)
             {
@@ -55,7 +59,7 @@ namespace OpenFindBearings.Identity.Controllers
             var success = await _smsCodeService.SendAsync(normalizedPhone, request.Type);
             if (!success)
             {
-                return ApiResponseHelper.BadRequest<object>(this, "发送过于频繁，请稍后再试");
+                return ApiResponseHelper.BadRequest<object>(this, "发送过于频繁或今日次数已达上限，请稍后再试");
             }
 
             _logger.LogInformation("验证码已发送: Phone={Phone}, Type={Type}", normalizedPhone, request.Type);
