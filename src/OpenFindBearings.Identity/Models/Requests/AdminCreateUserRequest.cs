@@ -10,13 +10,12 @@ namespace OpenFindBearings.Identity.Models.Requests
         [Required(ErrorMessage = "用户名不能为空")]
         public string UserName { get; set; } = string.Empty;
 
-        [Required(ErrorMessage = "邮箱不能为空")]
+        // 改动说明（2026-11-30）：邮箱与密码改为可选——Admin 后台建号表单不采集密码（用系统初始密码兜底），
+        // 邮箱也常留空；原来的 [Required] 会让后台建号永远 400（Email/Password 校验失败）
         [EmailAddress(ErrorMessage = "邮箱格式不正确")]
-        public string Email { get; set; } = string.Empty;
+        public string? Email { get; set; }
 
-        [Required(ErrorMessage = "密码不能为空")]
-        [MinLength(6, ErrorMessage = "密码长度至少6位")]
-        public string Password { get; set; } = string.Empty;
+        public string? Password { get; set; }
 
         [Required(ErrorMessage = "请选择租户")]
         public Guid TenantId { get; set; }

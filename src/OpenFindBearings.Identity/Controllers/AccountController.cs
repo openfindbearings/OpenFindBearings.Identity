@@ -379,6 +379,12 @@ namespace OpenFindBearings.Identity.Controllers
 
             // 改动说明（v2.19.0）：密码为空 → 用系统初始密码兜底，账号首登被强制改密
             // （LoginController 守卫），后台建号无需人工输密；显式指定密码则照常
+            // 改动说明（2026-11-30）：密码改为可选入参后，显式提供时仍要求至少 6 位
+            if (!string.IsNullOrWhiteSpace(request.Password) && request.Password.Length < 6)
+            {
+                return ApiResponseHelper.BadRequest<UserResponse>(this, "密码长度至少6位");
+            }
+
             var effectivePassword = string.IsNullOrWhiteSpace(request.Password)
                 ? _configuration["Security:InitialUserPassword"] ?? ""
                 : request.Password;
