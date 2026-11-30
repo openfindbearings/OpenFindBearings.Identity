@@ -153,20 +153,24 @@ namespace OpenFindBearings.Identity.Data
             bool isDevelopment,
             IConfiguration configuration)
         {
-            // 改动说明（v2.24.0 种子加固）：
-            //   1) 管理员账号在所有环境必须存在（后台登录与业务管理员身份依赖），不再受"有任意用户即跳过"影响；
-            //   2) 五个演示/测试账号只在 Development 创建，生产库不得出现已知密码的测试用户；
-            //   3) 管理员初始密码统一读 Security:InitialUserPassword，与后台"首次登录须改密"的口径一致。
+            // 改动说明（2026-11-30）：初始密码规则移到业务侧（Admin 按运营配置生成后传入），
+            //   Identity 只保留"必须改密"标记；这里读到的值仅用于种子账号的引导密码，
+            //   不再参与建号、重置与首登判定。种子账号同样置位必须改密。
             var adminPassword = configuration["Security:InitialUserPassword"];
             if (string.IsNullOrWhiteSpace(adminPassword))
             {
                 adminPassword = "Admin@123456";
             }
 
+            var systemAdmin = CreateSystemAdminUser();
+            var businessAdmin = CreateAdminUser();
+            systemAdmin.MarkMustChangePassword();
+            businessAdmin.MarkMustChangePassword();
+
             var usersWithPasswords = new List<(OidcUser User, string Password)>
             {
-                (CreateSystemAdminUser(), adminPassword),
-                (CreateAdminUser(), adminPassword)
+                (systemAdmin, adminPassword),
+                (businessAdmin, adminPassword)
             };
 
             if (isDevelopment)

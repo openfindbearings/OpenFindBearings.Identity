@@ -397,7 +397,6 @@ namespace OpenFindBearings.Identity.Services
         }
 
         /// <inheritdoc/>
-        /// <inheritdoc/>
         public async Task<ServiceResult> MarkBackendUserAsync(Guid id, CancellationToken ct = default)
         {
             var user = await _userManager.FindByIdAsync(id.ToString());
@@ -418,6 +417,37 @@ namespace OpenFindBearings.Identity.Services
             }
 
             return ServiceResult.Success();
+        }
+
+        /// <inheritdoc/>
+        public async Task<ServiceResult> SetMustChangePasswordAsync(Guid id, bool mustChange, CancellationToken ct = default)
+        {
+            // 改动说明（2026-11-30）：建号/管理员重置后按调用方意图置位，
+            // 认证服务只负责"是否必须改密"这一事实，不参与密码生成
+            var user = await _userManager.FindByIdAsync(id.ToString());
+            if (user == null)
+            {
+                return ServiceResult.Failure(new ServiceError { Code = "UserNotFound", Description = "用户不存在" });
+            }
+
+            if (mustChange) user.MarkMustChangePassword();
+            else user.ClearMustChangePassword();
+
+            var update = await _userManager.UpdateAsync(user);
+            if (!update.Succeeded)
+            {
+                var errors = update.Errors.Select(e => new ServiceError { Code = e.Code, Description = e.Description }).ToArray();
+                return ServiceResult.Failure(errors);
+            }
+
+            return ServiceResult.Success();
+        }
+
+        /// <inheritdoc/>
+        public async Task<bool> MustChangePasswordAsync(Guid id, CancellationToken ct = default)
+        {
+            var user = await _userManager.FindByIdAsync(id.ToString());
+            return user?.MustChangePassword == true;
         }
 
         public async Task<ServiceResult> RestoreAsync(Guid id, CancellationToken ct = default)

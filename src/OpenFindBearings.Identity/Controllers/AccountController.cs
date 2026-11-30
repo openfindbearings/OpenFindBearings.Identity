@@ -26,9 +26,7 @@ namespace OpenFindBearings.Identity.Controllers
         private readonly IUserService _userService;
         private readonly ApplicationDbContext _context;
         private readonly ILogger<AccountController> _logger;
-        // 改动说明（v2.19.0）：初始密码配置注入（Security:InitialUserPassword），
-        // 后台建号空密码兜底 + reset-to-default 端点共用
-        private readonly IConfiguration _configuration;
+
         // 改动说明（验证码改密）：短信验证码校验服务，移动端改密验证身份用（type=reset_password）
         private readonly ISmsCodeService _smsCodeService;
 
@@ -36,13 +34,11 @@ namespace OpenFindBearings.Identity.Controllers
             IUserService userService,
             ApplicationDbContext context,
             ILogger<AccountController> logger,
-            IConfiguration configuration,
             ISmsCodeService smsCodeService)
         {
             _userService = userService;
             _context = context;
             _logger = logger;
-            _configuration = configuration;
             _smsCodeService = smsCodeService;
         }
 
@@ -262,6 +258,9 @@ namespace OpenFindBearings.Identity.Controllers
                     result.GetErrorDictionary());
             }
 
+            // 改动说明（2026-11-30）：App 侧改密成功后同步清除"必须改密"标记
+            await _userService.SetMustChangePasswordAsync(userId.Value, false);
+
             _logger.LogInformation("修改密码成功: UserId={UserId}", userId);
             return ApiResponseHelper.Success<object>(this, null!, "Password changed successfully");
         }
@@ -377,21 +376,19 @@ namespace OpenFindBearings.Identity.Controllers
             if (!string.IsNullOrEmpty(adminTenantIdClaim) && Guid.TryParse(adminTenantIdClaim, out var atid))
                 adminTenantId = atid;
 
-            // 改动说明（v2.19.0）：密码为空 → 用系统初始密码兜底，账号首登被强制改密
-            // （LoginController 守卫），后台建号无需人工输密；显式指定密码则照常
-            // 改动说明（2026-11-30）：密码改为可选入参后，显式提供时仍要求至少 6 位
-            if (!string.IsNullOrWhiteSpace(request.Password) && request.Password.Length < 6)
-            {
-                return ApiResponseHelper.BadRequest<UserResponse>(this, "密码长度至少6位");
-            }
+            // 改动说明（2026-11-30）：密码由调用方（业务侧 Admin）按运营配置生成后传入，
+        // Identity 不再内置"初始密码"规则；提供密码时要求至少 6 位
+        if (!string.IsNullOrWhiteSpace(request.Password) && request.Password.Length < 6)
+        {
+            return ApiResponseHelper.BadRequest<UserResponse>(this, "密码长度至少6位");
+        }
 
-            var effectivePassword = string.IsNullOrWhiteSpace(request.Password)
-                ? _configuration["Security:InitialUserPassword"] ?? ""
-                : request.Password;
-            if (string.IsNullOrEmpty(effectivePassword))
-            {
-                return ApiResponseHelper.BadRequest<UserResponse>(this, "未提供密码且系统初始密码未配置");
-            }
+        if (string.IsNullOrWhiteSpace(request.Password))
+        {
+            return ApiResponseHelper.BadRequest<UserResponse>(this, "缺少密码：建号密码由调用方生成后传入");
+        }
+
+        var effectivePassword = request.Password;
 
             var dto = new CreateUserDto
             {
@@ -425,8 +422,13 @@ namespace OpenFindBearings.Identity.Controllers
                 }
             }
 
-            // 改动说明（2026-11-30）：管理端建号即后台账号，打标后移动端拒绝登录（渠道隔离）
+            // 改动说明（2026-11-30）：管理端建号即后台账号，打标后移动端拒绝登录（渠道隔离）；
+            // 密码由业务侧生成传入，按其意图决定是否强制首登改密
             await _userService.MarkBackendUserAsync(result.Data!.Id);
+            if (request.MustChangePassword)
+            {
+                await _userService.SetMustChangePasswordAsync(result.Data!.Id, true);
+            }
 
             var response = result.Data!.ToResponse();
             return ApiResponseHelper.Created(
@@ -653,41 +655,17 @@ namespace OpenFindBearings.Identity.Controllers
                     result.GetErrorDictionary());
             }
 
+            // 改动说明（2026-11-30）：重置后按调用方意图置位"必须改密"；
+            // 令牌吊销已由 ResetPasswordAsync 内部完成（RevokeAllRefreshTokensAsync）
+            if (request.MustChangePassword)
+            {
+                await _userService.SetMustChangePasswordAsync(id, true);
+            }
+
             _logger.LogInformation("管理员重置用户密码: UserId={UserId}, Operator={Operator}", id, GetCurrentUserName());
             return ApiResponseHelper.Success(this, result.Data!, "Password reset successfully");
         }
 
-        /// <summary>
-        /// 重置为系统初始密码（管理员，v2.19.0）
-        /// 密码值只在 Identity 配置（Security:InitialUserPassword）单一事实源，
-        /// 调用方不传密码杜绝"管理员各设各的记乱"；响应回显所用初始密码一次供转告本人，
-        /// 该账号下次登录会被强制改密（LoginController 守卫）
-        /// </summary>
-        [HttpPost("admin/users/{id}/reset-to-default")]
-        [Authorize(Roles = "SuperAdmin,Admin")]
-        public async Task<ActionResult<ApiResponse<string>>> AdminResetToInitialPassword(Guid id)
-        {
-            var tenantUser = await GetTenantUserAsync(id);
-            if (tenantUser == null)
-            {
-                return ApiResponseHelper.NotFound<string>(this, "User not found");
-            }
-
-            var initialPassword = _configuration["Security:InitialUserPassword"];
-            if (string.IsNullOrEmpty(initialPassword))
-            {
-                return ApiResponseHelper.BadRequest<string>(this, "系统初始密码未配置（Security:InitialUserPassword）");
-            }
-
-            var result = await _userService.ResetPasswordAsync(id, initialPassword);
-            if (!result.IsSuccess)
-            {
-                return ApiResponseHelper.BadRequest<string>(this, "Reset failed", result.GetErrorDictionary());
-            }
-
-            _logger.LogInformation("管理员重置用户为初始密码: UserId={UserId}, Operator={Operator}", id, GetCurrentUserName());
-            return ApiResponseHelper.Success(this, initialPassword, "已重置为初始密码");
-        }
 
         /// <summary>
         /// 恢复已删除用户（管理员）

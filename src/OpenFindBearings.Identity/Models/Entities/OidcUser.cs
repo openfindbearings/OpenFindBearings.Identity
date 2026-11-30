@@ -161,6 +161,19 @@ namespace OpenFindBearings.Identity.Models.Entities
         public void MarkBackendUser() => IsBackendUser = true;
 
         /// <summary>
+        /// 是否必须先修改密码（2026-11-30）：由建号/管理员重置入口置位，
+        /// 登录与授权入口据此强制跳转改密页；用户完成改密后清除。
+        /// 该标记是认证服务的通用能力，不关心密码由谁、按什么规则生成。
+        /// </summary>
+        public bool MustChangePassword { get; private set; }
+
+        /// <summary>标记为必须改密（管理员代设密码时置位）</summary>
+        public void MarkMustChangePassword() => MustChangePassword = true;
+
+        /// <summary>清除必须改密标记（用户完成改密后调用）</summary>
+        public void ClearMustChangePassword() => MustChangePassword = false;
+
+        /// <summary>
         /// 最后登录时间
         /// </summary>
         public DateTimeOffset? LastLoginAt { get; private set; }
