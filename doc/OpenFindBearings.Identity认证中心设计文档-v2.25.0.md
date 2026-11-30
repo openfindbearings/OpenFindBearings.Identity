@@ -1,8 +1,8 @@
 # OpenFindBearings.Identity 认证中心设计文档
 
-**版本：** v2.24.0
+**版本：** v2.25.0
 **日期：** 2026-11-30
-**状态：** 文档与代码同步（后台账号标记 / 手机号归一 / 服务间鉴权）
+**状态：** 文档与代码同步（必须改密标记 / 初始密码规则外移）
 
 ---
 
@@ -10,6 +10,7 @@
 
 | 版本 | 日期 | 变更说明 |
 |------|------|----------|
+| v2.25.0 | 2026-11-30 | 新增 `MustChangePassword` 标记与迁移；初始密码生成规则移出认证服务（由业务侧 Admin 按配置生成后传入）；建号/重置请求新增 `mustChangePassword`；登录与授权双防线改读标记；删除 `reset-to-default` 端点；种子账号置位 |
 | v2.24.0 | 2026-11-30 | **后台账号标记 + 手机号归一 + /api/users 服务间鉴权**：新增 IsBackendUser 并纳入渠道隔离；手机号统一 E.164（含回填与唯一索引）；business-api-client（client_credentials + api:internal）；login-methods 清理 |
 | v2.23.0 | 2026-11-29 | **渠道隔离与审计脱敏**：mobile-client 拒绝后台角色（password/sms/授权码兑换）、审计敏感字段脱敏与独立 scope、审计与系统配置控制器改 IdentitySystemAdmin、刷新与 userinfo 按 scope 下发、短信 type 白名单+日限 |
 | v2.22.1 | 2026-11-19 | **启动自检补齐**：`Program.cs` 启动时反射扫描本程序集内 `Migration` 子类，凡继承链上缺 `[DbContext]` 特性的（EF Core 的 `MigrationsAssembly` 会静默忽略、迁移不执行且无任何报错）记 `LogWarning` 列出类型名。与 API 项目同款兜底，自检失败不阻断启动 |
@@ -409,3 +410,34 @@ UseMiddleware<AuditLogMiddleware>()     ← 审计日志（认证之后，读取
 - 移动端登录/注册/商户入驻的**前端与 BFF 侧设计**见《OpenFindBearings.Taro/doc/01-架构设计/移动端登录与商户入驻设计-v1.2.0.md》；本文是 **Identity 侧权威认证设计**，两者交叉引用、不重复。
 - 商户成员模型/状态机/apply 契约的**业务侧**见 API《06-商户入驻与认证体系设计文档-v2.0.0.md》（v2.14.0 已对齐 §7.4/§10.3 及 Taro v1.2.0）。
 - 会话历史记录已归档至项目记忆（session memory），不再维护独立交接文档。
+---
+
+## 14. 必须改密与初始密码（v2.25.0）
+
+### 14.1 边界
+
+| 能力 | 归属 |
+|------|------|
+| 「该账号下次登录必须改密」这一状态与强制跳转 | Identity（通用认证能力） |
+| 「初始密码如何生成」（用户名+后缀、随机、调用方指定） | 业务侧（API 系统配置 + Admin 建号逻辑） |
+| 生成后把密码与标记一起交给 Identity | Admin → Identity 建号/重置接口 |
+
+认证服务不再内置任何"初始密码"概念，也不再读取 `Security:InitialUserPassword` 参与建号、重置或首登判定；该配置仅保留为**种子账号引导密码**。
+
+### 14.2 实现
+
+- `OidcUser.MustChangePassword`（bool，默认 false）+ `MarkMustChangePassword()` / `ClearMustChangePassword()`；迁移 `20261130120000_AddMustChangePassword`。
+- 建号 `POST /api/account/admin/users`：`password` 必填（由调用方生成），`mustChangePassword` 默认 true。
+- 重置 `POST /api/account/admin/users/{id}/reset-password`：`newPassword` + `mustChangePassword` 默认 true；令牌吊销由 `ResetPasswordAsync` 内部完成。
+- 删除 `POST /api/account/admin/users/{id}/reset-to-default`（不再由认证服务决定密码值）。
+- 双防线：`LoginController` 登录成功后若标记为 true → 302 `/profile/change-password?mustChange=1`；`AuthorizationController` 授权入口再查一次并弹回，防改密页被中途关闭后继续授权。
+- 改密清标记：MVC `ProfileController.ChangePassword` 与 API `AccountController.ChangeMyPassword` 成功后调用 `SetMustChangePasswordAsync(false)`。
+- App 用户：自助注册不经过建号/重置入口，标记恒 false，短信与密码登录行为不变。
+
+### 14.3 存量账号
+
+迁移默认 false（不再强制改密）。发版后由管理员对尚未改过初始密码的后台账号执行一次"重置密码"，即重新置位并强制首登改密；不自动置位以避免已改密管理员被集体打断。
+
+### 14.4 业务侧配置
+
+API 系统配置键 `Admin.InitialPasswordSuffix`（默认 `@123456`，分组 Admin），Admin 建号与重置时读取：密码 = 用户名去空白转小写 + 后缀。

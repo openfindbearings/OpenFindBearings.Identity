@@ -138,12 +138,10 @@ namespace OpenFindBearings.Identity.Controllers
             _logger.LogInformation("LoginSubmit: 登录成功, UserId={UserId}, Username={Username}, TenantId={TenantId}",
                 user.Id, user.UserName, tenantId);
 
-            // 改动说明（v2.19.0 初始密码强制改密）：当前密码恰为系统初始密码（后台建号/重置产生）
-            // 时，登录后不直达业务，先重定向改密页（mustChange 提示不可跳过文案）；
-            // app 自设密码用户与无密码（验证码/微信）用户比对恒 false，天然不受影响。
-            // 二次防绕过在 AuthorizationController 授权入口
-            var initialPassword = _config["Security:InitialUserPassword"];
-            if (!string.IsNullOrEmpty(initialPassword) && await _userManager.CheckPasswordAsync(user, initialPassword))
+            // 改动说明（2026-11-30）：改为读取账号上的"必须改密"标记（管理员代设密码时置位），
+            // 认证服务不再比对任何全局初始密码；用户完成改密后标记由改密流程清除。
+            // App 自助注册用户标记恒 false，天然不受影响。
+            if (user.MustChangePassword)
             {
                 _logger.LogInformation("初始密码用户登录，强制改密: UserId={UserId}", user.Id);
                 var backUrl = Uri.EscapeDataString(string.IsNullOrEmpty(returnUrl) ? "/" : returnUrl);

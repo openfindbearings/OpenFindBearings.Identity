@@ -85,6 +85,16 @@ namespace OpenFindBearings.Identity.Services.Interfaces
         Task<ServiceResult> MarkBackendUserAsync(Guid id, CancellationToken ct = default);
 
         /// <summary>
+        /// 设置/清除"下次登录必须改密"标记（管理员代设密码后置位）
+        /// </summary>
+        Task<ServiceResult> SetMustChangePasswordAsync(Guid id, bool mustChange, CancellationToken ct = default);
+
+        /// <summary>
+        /// 查询用户是否必须先改密
+        /// </summary>
+        Task<bool> MustChangePasswordAsync(Guid id, CancellationToken ct = default);
+
+        /// <summary>
         /// 彻底删除用户（物理删除，不可恢复，仅限已软删除用户）
         /// </summary>
         Task<ServiceResult> HardDeleteAsync(Guid id, CancellationToken ct = default);

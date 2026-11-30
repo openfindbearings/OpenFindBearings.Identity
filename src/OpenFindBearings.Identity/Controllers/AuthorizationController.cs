@@ -139,17 +139,15 @@ namespace OpenFindBearings.Identity.Controllers
                     }
                 }
 
-                // 改动说明（v2.19.0 初始密码防绕过）：已登录 cookie 用户若密码仍为系统初始密码
-                // （如登录后改密页被中途关闭、cookie 仍在），授权入口弹回强制改密页，
-                // 改完重新登录回到本 authorize 请求；与 LoginController 登录守卫构成双防线
+                // 改动说明（2026-11-30）：已登录 cookie 用户若仍带"必须改密"标记（如登录后改密页被关闭）
+                // 授权入口弹回强制改密页；与 LoginController 登录守卫构成双防线
                 {
                     var guardUserIdClaim = authResult.Principal.FindFirstValue(ClaimTypes.NameIdentifier);
                     if (Guid.TryParse(guardUserIdClaim, out var guardUserId))
                     {
-                        var initialPassword = _configuration["Security:InitialUserPassword"];
-                        if (!string.IsNullOrEmpty(initialPassword) && await _userService.CheckPasswordAsync(guardUserId, initialPassword))
+                        if (await _userService.MustChangePasswordAsync(guardUserId))
                         {
-                            _logger.LogInformation("授权请求: 初始密码用户弹回强制改密 UserId={UserId}", guardUserId);
+                            _logger.LogInformation("授权请求: 待改密用户弹回强制改密 UserId={UserId}", guardUserId);
                             var authorizeBack = Request.PathBase + Request.Path + Request.QueryString;
                             return Redirect($"/profile/change-password?mustChange=1&returnUrl={Uri.EscapeDataString(authorizeBack.ToString())}");
                         }

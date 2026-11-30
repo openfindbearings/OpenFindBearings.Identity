@@ -87,6 +87,9 @@ namespace OpenFindBearings.Identity.Controllers;
             return View();
         }
 
+        // 改动说明（2026-11-30）：改密成功后清除"必须改密"标记，否则授权入口会无限弹回改密页
+        await _userService.SetMustChangePasswordAsync(userId, false);
+
         _logger.LogInformation("修改密码成功: UserId={UserId}", userId);
 
         await _signInManager.SignOutAsync();
