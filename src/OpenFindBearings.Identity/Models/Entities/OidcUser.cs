@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Identity;
 using OpenFindBearings.Identity.Models.ValueObjects;
 
 namespace OpenFindBearings.Identity.Models.Entities
@@ -149,6 +149,16 @@ namespace OpenFindBearings.Identity.Models.Entities
         /// - LockoutEnabled: 系统临时锁定（输错密码）
         /// </summary>
         public bool IsEnabled { get; private set; } = true;
+
+        /// <summary>
+        /// 是否后台账号（2026-11-30）：由管理端建号入口置位（Admin 面板 / Identity 管理页）。
+        /// 后台账号只能走 admin_client 授权码流程，移动端 mobile-client 一律拒绝；
+        /// 业务侧 RBAC 角色在 API 库，与这里无关。
+        /// </summary>
+        public bool IsBackendUser { get; private set; }
+
+        /// <summary>标记为后台账号（仅建号入口调用，不提供取消）</summary>
+        public void MarkBackendUser() => IsBackendUser = true;
 
         /// <summary>
         /// 最后登录时间

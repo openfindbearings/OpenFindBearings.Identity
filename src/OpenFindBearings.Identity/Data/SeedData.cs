@@ -243,6 +243,8 @@ namespace OpenFindBearings.Identity.Data
                 familyName: "管理员");
 
             SetIdViaReflection(user, TenantConstants.SystemAdminUserId);
+            // 改动说明（2026-11-30）：种子管理员属后台账号，移动端拒绝登录
+            user.MarkBackendUser();
 
             user.UpdateProfile(
                 name: "系统管理员",
@@ -272,6 +274,8 @@ namespace OpenFindBearings.Identity.Data
                 familyName: "员");
 
             SetIdViaReflection(user, TenantConstants.BusinessAdminUserId);
+            // 改动说明（2026-11-30）：种子管理员属后台账号，移动端拒绝登录
+            user.MarkBackendUser();
 
             user.UpdateProfile(
                 name: "业务管理员",
@@ -532,6 +536,31 @@ namespace OpenFindBearings.Identity.Data
             // 改动说明（v2.22.0 凭据卫生）：开源版不提供同步服务，删除了此前写死密钥的
 //   sync-client 种子。需要 M2M 同步的服务端由部署方在扩展里自行注册客户端，
 //   密钥从密钥管理系统注入，不得进入源码或公开仓库。
+
+            // 改动说明（2026-11-30 B）：业务 API 调用 /api/users 的服务间客户端。
+            // 密钥只从配置注入（Seed:Clients:BusinessApi:ClientSecret），缺失则跳过注册，
+            // 此时业务 API 的 /api/users 调用会被 401（部署方必须成对配置）。
+            var businessApiSecret = configuration["Seed:Clients:BusinessApi:ClientSecret"];
+            if (!string.IsNullOrWhiteSpace(businessApiSecret))
+            {
+                await CreateIfNotExistsAsync(new OpenIddictApplicationDescriptor
+                {
+                    ClientId = "business-api-client",
+                    ClientSecret = businessApiSecret,
+                    ClientType = ClientTypes.Confidential,
+                    DisplayName = "业务 API（服务间）",
+                    Permissions =
+                    {
+                        Permissions.Endpoints.Token,
+                        Permissions.GrantTypes.ClientCredentials,
+                        Permissions.Prefixes.Scope + "api:internal"
+                    }
+                }, "business-api-client", ofbTenantId);
+            }
+            else
+            {
+                logger.LogWarning("未配置 Seed:Clients:BusinessApi:ClientSecret，跳过 business-api-client 注册（/api/users 将拒绝调用）");
+            }
 
             await CreateIfNotExistsAsync(new OpenIddictApplicationDescriptor
             {
@@ -956,6 +985,8 @@ namespace OpenFindBearings.Identity.Data
             // 改动说明：api:maui 统一重命名为 api:mobile
             await CreateScopeWithTenantAsync("api:mobile", new[] { ApiResourceConstants.BaseApi });
             await CreateScopeWithTenantAsync("api:web", new[] { ApiResourceConstants.BaseApi });
+            // 改动说明（2026-11-30 B）：业务 API 服务间调用 scope（仅 business-api-client 持有）
+            await CreateScopeWithTenantAsync("api:internal", new[] { ApiResourceConstants.BaseApi });
 
             // 改动说明（v2.18.0 通用扩展机制）：扩展贡献的额外 scope（如外部扩展 scope），开源无扩展 = 无
             foreach (var ext in extensions)

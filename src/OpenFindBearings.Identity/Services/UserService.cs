@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using OpenFindBearings.Identity.Data.Repositories.Interfaces;
 using OpenFindBearings.Identity.Extensions;
@@ -190,8 +190,11 @@ namespace OpenFindBearings.Identity.Services
             if (string.IsNullOrWhiteSpace(phoneNumber))
                 return null;
 
+            // 2026-11-30 手机号治理：查询前归一为 E.164，避免 138... 与 +86138... 被当成两个号
+            var normalized = Helpers.PhoneNumberHelper.TryNormalize(phoneNumber, out var e164) ? e164 : phoneNumber;
+
             var user = await _userManager.Users
-                .FirstOrDefaultAsync(u => u.PhoneNumber == phoneNumber && u.IsActive, ct);
+                .FirstOrDefaultAsync(u => u.PhoneNumber == normalized && u.IsActive, ct);
 
             return user != null ? user.ToDto() : null;
         }
@@ -201,8 +204,10 @@ namespace OpenFindBearings.Identity.Services
             if (string.IsNullOrWhiteSpace(phoneNumber))
                 return null;
 
+            var normalized = Helpers.PhoneNumberHelper.TryNormalize(phoneNumber, out var e164) ? e164 : phoneNumber;
+
             var user = await _userManager.Users
-                .FirstOrDefaultAsync(u => u.PhoneNumber == phoneNumber && u.IsActive && u.TenantId == tenantId, ct);
+                .FirstOrDefaultAsync(u => u.PhoneNumber == normalized && u.IsActive && u.TenantId == tenantId, ct);
 
             return user != null ? user.ToDto() : null;
         }
@@ -227,6 +232,20 @@ namespace OpenFindBearings.Identity.Services
                     Code = "TenantRequired",
                     Description = "创建用户时必须指定租户"
                 });
+            }
+
+            // 2026-11-30 手机号治理：建号时统一存 E.164，非法号直接拒绝
+            if (!string.IsNullOrWhiteSpace(request.PhoneNumber))
+            {
+                if (!Helpers.PhoneNumberHelper.TryNormalize(request.PhoneNumber, out var normalizedPhone))
+                {
+                    return ServiceResult<UserDto>.Failure(new ServiceError
+                    {
+                        Code = "PhoneNumberInvalid",
+                        Description = "手机号格式不正确"
+                    });
+                }
+                request.PhoneNumber = normalizedPhone;
             }
 
             var user = OidcUser.Create(
@@ -289,7 +308,19 @@ namespace OpenFindBearings.Identity.Services
             }
             if (request.PhoneNumber != null)
             {
-                user.PhoneNumber = request.PhoneNumber;
+                // 2026-11-30：改号同样归一；空串表示清除
+                if (request.PhoneNumber.Length == 0)
+                {
+                    user.PhoneNumber = null;
+                }
+                else if (Helpers.PhoneNumberHelper.TryNormalize(request.PhoneNumber, out var normalizedPhone))
+                {
+                    user.PhoneNumber = normalizedPhone;
+                }
+                else
+                {
+                    return ServiceResult.Failure(new ServiceError { Code = "PhoneNumberInvalid", Description = "手机号格式不正确" });
+                }
             }
 
             var result = await _userManager.UpdateAsync(user);
@@ -366,6 +397,29 @@ namespace OpenFindBearings.Identity.Services
         }
 
         /// <inheritdoc/>
+        /// <inheritdoc/>
+        public async Task<ServiceResult> MarkBackendUserAsync(Guid id, CancellationToken ct = default)
+        {
+            var user = await _userManager.FindByIdAsync(id.ToString());
+            if (user == null)
+            {
+                return ServiceResult.Failure(new ServiceError { Code = "UserNotFound", Description = "用户不存在" });
+            }
+
+            if (!user.IsBackendUser)
+            {
+                user.MarkBackendUser();
+                var update = await _userManager.UpdateAsync(user);
+                if (!update.Succeeded)
+                {
+                    var errors = update.Errors.Select(e => new ServiceError { Code = e.Code, Description = e.Description }).ToArray();
+                    return ServiceResult.Failure(errors);
+                }
+            }
+
+            return ServiceResult.Success();
+        }
+
         public async Task<ServiceResult> RestoreAsync(Guid id, CancellationToken ct = default)
         {
             var user = await _userManager.FindByIdAsync(id.ToString());

@@ -21,6 +21,14 @@ namespace OpenFindBearings.Identity.Data
 
             // Identity 表重命名 + 租户影子属性
             builder.Entity<OidcUser>(e => e.ToTable("Users"));
+            // 2026-11-30 手机号治理：同一租户内手机号唯一（空值不参与）
+            builder.Entity<OidcUser>(e =>
+            {
+                e.HasIndex(x => new { x.PhoneNumber, x.TenantId })
+                    .IsUnique()
+                    .HasFilter("\"PhoneNumber\" IS NOT NULL")
+                    .HasDatabaseName("IX_Users_PhoneNumber_TenantId");
+            });
             builder.Entity<IdentityRole<Guid>>(e =>
             {
                 e.ToTable("Roles");

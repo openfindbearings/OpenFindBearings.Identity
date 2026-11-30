@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using OpenFindBearings.Identity.Constants;
@@ -418,6 +418,9 @@ namespace OpenFindBearings.Identity.Controllers
                     await _userService.AddToRoleAsync(result.Data!.Id, role);
                 }
             }
+
+            // 改动说明（2026-11-30）：管理端建号即后台账号，打标后移动端拒绝登录（渠道隔离）
+            await _userService.MarkBackendUserAsync(result.Data!.Id);
 
             var response = result.Data!.ToResponse();
             return ApiResponseHelper.Created(

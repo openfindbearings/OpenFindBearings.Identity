@@ -83,6 +83,9 @@ namespace OpenFindBearings.Identity.Controllers
                 }
             }
 
+            // 改动说明（2026-11-30）：身份基础设施管理页建号同样视为后台账号
+            await _userService.MarkBackendUserAsync(result.Data!.Id);
+
             TempData["Success"] = "用户创建成功";
             return RedirectToAction(nameof(Index));
         }

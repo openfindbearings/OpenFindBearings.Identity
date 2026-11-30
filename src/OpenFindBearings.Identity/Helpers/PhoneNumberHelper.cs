@@ -1,4 +1,4 @@
-﻿using PhoneNumbers;
+using PhoneNumbers;
 using System.ComponentModel.DataAnnotations;
 
 namespace OpenFindBearings.Identity.Helpers
@@ -43,6 +43,31 @@ namespace OpenFindBearings.Identity.Helpers
                            numberType == PhoneNumberType.FIXED_LINE_OR_MOBILE;
                 }
 
+                return true;
+            }
+            catch (NumberParseException)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 归一化为 E.164（2026-11-30 手机号治理）：默认区域 CN，显式国家码优先。
+        /// 解析失败返回 false（调用方应拒绝而不是原样存库）。
+        /// </summary>
+        public static bool TryNormalize(string? phoneNumber, out string e164, string defaultRegion = "CN")
+        {
+            e164 = string.Empty;
+            if (string.IsNullOrWhiteSpace(phoneNumber))
+                return false;
+
+            try
+            {
+                var parsed = _phoneNumberUtil.Parse(phoneNumber, defaultRegion);
+                if (!_phoneNumberUtil.IsValidNumber(parsed))
+                    return false;
+
+                e164 = _phoneNumberUtil.Format(parsed, PhoneNumberFormat.E164);
                 return true;
             }
             catch (NumberParseException)

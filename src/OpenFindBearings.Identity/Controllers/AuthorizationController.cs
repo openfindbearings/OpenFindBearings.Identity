@@ -799,8 +799,19 @@ namespace OpenFindBearings.Identity.Controllers
                 }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
             }
 
+            // 2026-11-30 手机号治理：登录与发码使用同一归一结果，避免 +86 与裸号分裂成两个账号
+            if (!Helpers.PhoneNumberHelper.TryNormalize(phone, out var normalizedPhone))
+            {
+                _logger.LogWarning("SMS模式: 手机号格式非法 Phone={Phone}", phone);
+                return Forbid(new AuthenticationProperties(new Dictionary<string, string?>
+                {
+                    [OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.InvalidGrant,
+                    [OpenIddictServerAspNetCoreConstants.Properties.ErrorDescription] = "Invalid phone or code."
+                }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+            }
+
             // 验证验证码
-            var isValid = await _smsCodeService.ValidateAsync(phone, code, SmsCodeTypeConstants.Login);
+            var isValid = await _smsCodeService.ValidateAsync(normalizedPhone, code, SmsCodeTypeConstants.Login);
             if (!isValid)
             {
                 _logger.LogWarning("SMS模式: 验证码无效 Phone={Phone}", phone);
@@ -824,17 +835,17 @@ namespace OpenFindBearings.Identity.Controllers
             }
 
             // 查找或创建用户
-            var userDto = await _userService.GetByPhoneNumberAsync(phone, tenantInfo.TenantId.Value);
+            var userDto = await _userService.GetByPhoneNumberAsync(normalizedPhone, tenantInfo.TenantId.Value);
             OidcUser user;
 
             if (userDto == null)
             {
                 user = OidcUser.Create(
-                    userName: phone,
+                    userName: normalizedPhone,
                     email: null,
                     tenantId: tenantInfo.TenantId,
-                    phoneNumber: phone,
-                    name: phone
+                    phoneNumber: normalizedPhone,
+                    name: normalizedPhone
                 );
 
                 var createResult = await _userManager.CreateAsync(user);
@@ -1183,9 +1194,21 @@ namespace OpenFindBearings.Identity.Controllers
     /// </summary>
     private async Task<bool> IsStaffAccountAsync(Guid userId)
     {
+        // 改动说明（2026-11-30 方案 A）：除认证层角色外，还看建号时打的 IsBackendUser 标记——
+        // 业务管理员/运营/审核由 Admin 面板建号，认证层角色是 User，仅靠角色会漏拦
+        if (await IsBackendUserFlagSetAsync(userId))
+            return true;
+
         var roles = await _userService.GetRolesAsync(userId);
         return roles.Any(r => string.Equals(r, "Admin", StringComparison.OrdinalIgnoreCase)
             || string.Equals(r, "SuperAdmin", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>读取后台账号标记（UserDto 未暴露该字段，走 UserManager 取实体）</summary>
+    private async Task<bool> IsBackendUserFlagSetAsync(Guid userId)
+    {
+        var user = await _userManager.FindByIdAsync(userId.ToString());
+        return user?.IsBackendUser == true;
     }
 
     /// <summary>请求是否来自移动端公开客户端</summary>
