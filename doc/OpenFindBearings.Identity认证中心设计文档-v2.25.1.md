@@ -1,8 +1,8 @@
 # OpenFindBearings.Identity 认证中心设计文档
 
-**版本：** v2.25.0
+**版本：** v2.25.1
 **日期：** 2026-11-30
-**状态：** 文档与代码同步（必须改密标记 / 初始密码规则外移）
+**状态：** 文档与代码同步（必须改密标记 / 发码端点返回类型修正）
 
 ---
 
@@ -10,6 +10,7 @@
 
 | 版本 | 日期 | 变更说明 |
 |------|------|----------|
+| v2.25.1 | 2026-11-30 | 修正 `/api/sms/send-code` 返回类型（`ActionResult<object>` → `ActionResult<ApiResponse<object>>`）：原先 helper 的 ActionResult 被装箱成普通对象序列化，状态码恒 200、body 为 `{result,value}`，导致"每日上限/发送过频"的 400 与文案全部丢失、客户端误以为已发送 |
 | v2.25.0 | 2026-11-30 | 新增 `MustChangePassword` 标记与迁移；初始密码生成规则移出认证服务（由业务侧 Admin 按配置生成后传入）；建号/重置请求新增 `mustChangePassword`；登录与授权双防线改读标记；删除 `reset-to-default` 端点；种子账号置位 |
 | v2.24.0 | 2026-11-30 | **后台账号标记 + 手机号归一 + /api/users 服务间鉴权**：新增 IsBackendUser 并纳入渠道隔离；手机号统一 E.164（含回填与唯一索引）；business-api-client（client_credentials + api:internal）；login-methods 清理 |
 | v2.23.0 | 2026-11-29 | **渠道隔离与审计脱敏**：mobile-client 拒绝后台角色（password/sms/授权码兑换）、审计敏感字段脱敏与独立 scope、审计与系统配置控制器改 IdentitySystemAdmin、刷新与 userinfo 按 scope 下发、短信 type 白名单+日限 |
