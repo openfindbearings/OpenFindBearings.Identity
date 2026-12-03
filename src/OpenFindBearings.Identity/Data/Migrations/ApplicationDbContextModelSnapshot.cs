@@ -273,9 +273,9 @@ namespace OpenFindBearings.Identity.Data.Migrations
                     b.Property<bool>("IsActive")
                         .HasColumnType("boolean");
 
-
                     b.Property<bool>("IsBackendUser")
                         .HasColumnType("boolean");
+
                     b.Property<bool>("IsEnabled")
                         .HasColumnType("boolean");
 
@@ -302,6 +302,11 @@ namespace OpenFindBearings.Identity.Data.Migrations
 
                     b.Property<string>("MiddleName")
                         .HasColumnType("text");
+
+                    // 改动说明（补齐快照）：AddMustChangePassword 迁移落地时漏更新应用侧快照，
+                    // EF 10 判定模型与快照不一致会抛 PendingModelChangesWarning 阻断启动。
+                    b.Property<bool>("MustChangePassword")
+                        .HasColumnType("boolean");
 
                     b.Property<string>("Name")
                         .HasColumnType("text");
