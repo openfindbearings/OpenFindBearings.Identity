@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using OpenFindBearings.Identity.Constants;
@@ -7,8 +8,10 @@ using OpenFindBearings.Identity.Extensions;
 using OpenFindBearings.Identity.Helpers;
 using OpenFindBearings.Identity.Models.DTOs;
 using OpenFindBearings.Identity.Models.DTOs.User;
+using OpenFindBearings.Identity.Models.Entities;
 using OpenFindBearings.Identity.Models.Requests;
 using OpenFindBearings.Identity.Models.Responses;
+using OpenFindBearings.Identity.Services.ExternalAuth;
 using OpenFindBearings.Identity.Services.Interfaces;
 using OpenIddict.Validation.AspNetCore;
 using System.Security.Claims;
@@ -30,16 +33,24 @@ namespace OpenFindBearings.Identity.Controllers
         // 改动说明（验证码改密）：短信验证码校验服务，移动端改密验证身份用（type=reset_password）
         private readonly ISmsCodeService _smsCodeService;
 
+        // 改动说明（第三方登录）：绑定第三方账号需要 UserManager 写 UserLogins，用工厂按 provider 选实现
+        private readonly UserManager<OidcUser> _userManager;
+        private readonly ExternalAuthProviderFactory _externalAuthProviderFactory;
+
         public AccountController(
             IUserService userService,
             ApplicationDbContext context,
             ILogger<AccountController> logger,
-            ISmsCodeService smsCodeService)
+            ISmsCodeService smsCodeService,
+            UserManager<OidcUser> userManager,
+            ExternalAuthProviderFactory externalAuthProviderFactory)
         {
             _userService = userService;
             _context = context;
             _logger = logger;
             _smsCodeService = smsCodeService;
+            _userManager = userManager;
+            _externalAuthProviderFactory = externalAuthProviderFactory;
         }
 
         #region ========== 公开接口（无需认证）==========
@@ -263,6 +274,355 @@ namespace OpenFindBearings.Identity.Controllers
 
             _logger.LogInformation("修改密码成功: UserId={UserId}", userId);
             return ApiResponseHelper.Success<object>(this, null!, "Password changed successfully");
+        }
+
+        /// <summary>
+        /// 绑定第三方账号（微信/抖音小程序）。
+        /// 外部平台只负责身份认证：用当前登录用户 + 平台 code 换 openid 写入 UserLogins 后，该平台即可静默登录。
+        /// 个人主体小程序不支持手机号快速验证，故绑定发生在短信登录成功之后，由前端静默调用。
+        /// </summary>
+        [HttpPost("me/bind-social")]
+        public async Task<ActionResult<ApiResponse<object>>> BindSocial([FromBody] BindSocialRequest request)
+        {
+            var bindUserId = GetCurrentUserId();
+            if (bindUserId == null)
+            {
+                return ApiResponseHelper.Unauthorized<object>(this, "User not authenticated");
+            }
+
+            var bindUser = await _userManager.FindByIdAsync(bindUserId.Value.ToString());
+            if (bindUser == null)
+            {
+                return ApiResponseHelper.NotFound<object>(this, "User not found");
+            }
+
+            IExternalAuthProvider provider;
+            try
+            {
+                provider = _externalAuthProviderFactory.Resolve(request.Provider);
+            }
+            catch (ExternalAuthException ex)
+            {
+                _logger.LogWarning("绑定第三方账号: {Message}", ex.Message);
+                return ApiResponseHelper.BadRequest<object>(this, "不支持的登录方式");
+            }
+
+            if (!provider.IsConfigured)
+            {
+                _logger.LogWarning("绑定第三方账号: 平台 {Provider} 未配置凭证", request.Provider);
+                return ApiResponseHelper.BadRequest<object>(this, "该登录方式暂未开通");
+            }
+
+            ExternalIdentity bindIdentity;
+            try
+            {
+                bindIdentity = await provider.ExchangeCodeAsync(request.Code, HttpContext.RequestAborted);
+            }
+            catch (ExternalAuthException ex)
+            {
+                _logger.LogWarning("绑定第三方账号: 换取 openid 失败 Error={Error} Message={Message}", ex.Error, ex.Message);
+                return ApiResponseHelper.BadRequest<object>(this, ex.Message);
+            }
+
+            var bindProvider = provider.ProviderType.ToLowerString();
+
+            var occupied = await _userManager.FindByLoginAsync(bindProvider, bindIdentity.OpenId);
+            string? mergedAuthUserId = null;
+
+            if (occupied != null && occupied.Id != bindUser.Id)
+            {
+                // 改动说明（2026-12-12 账号合并）：第三方首次登录会静默建空号，用户随后
+                // 用手机号登录原账号时会把同一个 openid 再绑一次。这里把「无手机号 +
+                // 非后台 + 系统自动建号」的空号吸收进当前账号：转移 openid/unionid、
+                // 软删空号，并返回其 sub 供 BFF 迁移业务数据。
+                if (!await CanAbsorbSocialAccountAsync(occupied))
+                {
+                    _logger.LogWarning("绑定第三方账号: openid 已被其他账号占用 TargetUserId={UserId}", bindUser.Id);
+                    return ApiResponseHelper.Conflict<object>(this, "该账号已绑定其他用户");
+                }
+
+                await _userManager.RemoveLoginAsync(occupied, bindProvider, bindIdentity.OpenId);
+
+                var moveLoginResult = await _userManager.AddLoginAsync(
+                    bindUser, new UserLoginInfo(bindProvider, bindIdentity.OpenId, bindProvider));
+                if (!moveLoginResult.Succeeded)
+                {
+                    var moveErrors = string.Join(", ", moveLoginResult.Errors.Select(e => e.Description));
+                    _logger.LogError("绑定第三方账号: 转移 openid 失败 From={FromUserId} To={ToUserId}, Errors={Errors}",
+                        occupied.Id, bindUser.Id, moveErrors);
+                    return ApiResponseHelper.InternalError<object>(this, "绑定失败，请稍后重试");
+                }
+
+                // unionid 与 openid 同源，一并转移，否则下次按联合身份查找仍会命中空号
+                if (!string.IsNullOrEmpty(bindIdentity.UnionId))
+                {
+                    var unionProviderKey = bindProvider + ExternalAuthDefaults.UnionIdSuffix;
+                    var unionOwner = await _userManager.FindByLoginAsync(unionProviderKey, bindIdentity.UnionId);
+                    if (unionOwner != null && unionOwner.Id == occupied.Id)
+                    {
+                        await _userManager.RemoveLoginAsync(occupied, unionProviderKey, bindIdentity.UnionId);
+                        await _userManager.AddLoginAsync(
+                            bindUser, new UserLoginInfo(unionProviderKey, bindIdentity.UnionId, unionProviderKey));
+                    }
+                }
+
+                occupied.SoftDelete();
+                await _userManager.UpdateAsync(occupied);
+
+                mergedAuthUserId = occupied.Sub;
+                _logger.LogInformation("绑定第三方账号: 已吸收空号 From={FromUserId} To={ToUserId}",
+                    occupied.Id, bindUser.Id);
+            }
+            else if (occupied == null)
+            {
+                var addLoginResult = await _userManager.AddLoginAsync(
+                    bindUser, new UserLoginInfo(bindProvider, bindIdentity.OpenId, bindProvider));
+                if (!addLoginResult.Succeeded)
+                {
+                    var errors = string.Join(", ", addLoginResult.Errors.Select(e => e.Description));
+                    _logger.LogError("绑定第三方账号失败: UserId={UserId}, Errors={Errors}", bindUser.Id, errors);
+                    return ApiResponseHelper.InternalError<object>(this, "绑定失败，请稍后重试");
+                }
+
+                // unionid 一并记录，供同主体其他应用（其他小程序/公众号）复用同一账号
+                if (!string.IsNullOrEmpty(bindIdentity.UnionId))
+                {
+                    var unionProviderKey = bindProvider + ExternalAuthDefaults.UnionIdSuffix;
+                    var unionOccupied = await _userManager.FindByLoginAsync(unionProviderKey, bindIdentity.UnionId);
+                    if (unionOccupied == null)
+                    {
+                        await _userManager.AddLoginAsync(
+                            bindUser, new UserLoginInfo(unionProviderKey, bindIdentity.UnionId, unionProviderKey));
+                    }
+                }
+            }
+
+            _logger.LogInformation("绑定第三方账号成功: UserId={UserId}, Provider={Provider}", bindUser.Id, bindProvider);
+            return ApiResponseHelper.Success<object>(this, new { mergedAuthUserId }, "绑定成功");
+        }
+
+        /// <summary>
+        /// 绑定或更换当前账号的手机号。
+        /// mode=bind：当前无手机号，验证新号后直接绑定；
+        /// mode=change：当前已有手机号，需旧号 + 新号双验证；
+        /// 旧号丢失时可用已绑定的第三方身份（VerifyProvider + VerifyCode）替代旧号验证。
+        /// </summary>
+        /// <param name="request">绑定或更换请求</param>
+        [HttpPost("me/phone")]
+        public async Task<ActionResult<ApiResponse<object>>> BindPhone([FromBody] BindPhoneRequest request)
+        {
+            var userId = GetCurrentUserId();
+            if (userId == null)
+            {
+                return ApiResponseHelper.Unauthorized<object>(this, "User not authenticated");
+            }
+
+            var user = await _userManager.FindByIdAsync(userId.Value.ToString());
+            if (user == null)
+            {
+                return ApiResponseHelper.NotFound<object>(this, "User not found");
+            }
+
+            var mode = (request.Mode ?? "bind").Trim().ToLowerInvariant();
+            if (mode != "bind" && mode != "change")
+            {
+                return ApiResponseHelper.BadRequest<object>(this, "不支持的操作模式");
+            }
+
+            if (mode == "bind" && !string.IsNullOrWhiteSpace(user.PhoneNumber))
+            {
+                return ApiResponseHelper.BadRequest<object>(this, "当前账号已绑定手机号，请使用更换手机号");
+            }
+            if (mode == "change" && string.IsNullOrWhiteSpace(user.PhoneNumber))
+            {
+                return ApiResponseHelper.BadRequest<object>(this, "当前账号尚未绑定手机号，请先绑定");
+            }
+
+            // 目标号码统一归一为 E.164，避免 +86 与裸号分裂成两个账号
+            var targetRaw = mode == "bind" ? request.Phone : request.NewPhone;
+            var targetCode = mode == "bind" ? request.Code : request.NewCode;
+            if (!PhoneNumberHelper.TryNormalize(targetRaw, out var targetPhone))
+            {
+                return ApiResponseHelper.BadRequest<object>(this, "手机号格式不正确");
+            }
+            if (string.IsNullOrWhiteSpace(targetCode))
+            {
+                return ApiResponseHelper.BadRequest<object>(this, "请输入验证码");
+            }
+
+            // 更换模式：先证明操作者是原主（旧号验证码或已绑定的第三方身份）
+            if (mode == "change")
+            {
+                var ownerVerified = false;
+
+                if (!string.IsNullOrWhiteSpace(request.VerifyProvider) && !string.IsNullOrWhiteSpace(request.VerifyCode))
+                {
+                    IExternalAuthProvider verifyProvider;
+                    try
+                    {
+                        verifyProvider = _externalAuthProviderFactory.Resolve(request.VerifyProvider);
+                    }
+                    catch (ExternalAuthException)
+                    {
+                        return ApiResponseHelper.BadRequest<object>(this, "不支持的验证方式");
+                    }
+
+                    if (!verifyProvider.IsConfigured)
+                    {
+                        return ApiResponseHelper.BadRequest<object>(this, "该验证方式暂未开通");
+                    }
+
+                    try
+                    {
+                        var identity = await verifyProvider.ExchangeCodeAsync(request.VerifyCode, HttpContext.RequestAborted);
+                        var boundAccount = await _userManager.FindByLoginAsync(
+                            verifyProvider.ProviderType.ToLowerString(), identity.OpenId);
+                        ownerVerified = boundAccount != null && boundAccount.Id == user.Id;
+                    }
+                    catch (ExternalAuthException ex)
+                    {
+                        _logger.LogWarning("更换手机号: 第三方验证失败 Error={Error} Message={Message}", ex.Error, ex.Message);
+                        return ApiResponseHelper.BadRequest<object>(this, "第三方验证失败，请重新授权");
+                    }
+                }
+                else
+                {
+                    if (!PhoneNumberHelper.TryNormalize(request.OldPhone, out var oldPhone))
+                    {
+                        return ApiResponseHelper.BadRequest<object>(this, "原手机号格式不正确");
+                    }
+                    if (!string.Equals(oldPhone, user.PhoneNumber, StringComparison.Ordinal))
+                    {
+                        return ApiResponseHelper.BadRequest<object>(this, "原手机号与当前绑定号码不一致");
+                    }
+                    ownerVerified = await _smsCodeService.ValidateAsync(
+                        oldPhone, request.OldCode ?? string.Empty, SmsCodeTypeConstants.Bind);
+                }
+
+                if (!ownerVerified)
+                {
+                    return ApiResponseHelper.BadRequest<object>(this, "原手机号验证未通过");
+                }
+            }
+
+            // 新号验证码校验（证明新号在手）
+            var newCodeValid = await _smsCodeService.ValidateAsync(
+                targetPhone, targetCode, SmsCodeTypeConstants.Bind);
+            if (!newCodeValid)
+            {
+                return ApiResponseHelper.BadRequest<object>(this, "验证码无效或已过期");
+            }
+
+            // 占用检查：号码属于其他账号时拒绝，提示走验证码登录（登录后自动吸收微信空号）
+            var occupied = user.TenantId.HasValue
+                ? await _userService.GetByPhoneNumberAsync(targetPhone, user.TenantId.Value)
+                : await _userService.GetByPhoneNumberAsync(targetPhone);
+            if (occupied != null && occupied.Id != user.Id)
+            {
+                _logger.LogWarning("绑定手机号: 号码已被其他账号占用 UserId={UserId}", user.Id);
+                return ApiResponseHelper.Conflict<object>(this, "该手机号已被其他账号使用，请退出后用手机号验证码登录");
+            }
+
+            var setResult = await _userManager.SetPhoneNumberAsync(user, targetPhone);
+            if (!setResult.Succeeded)
+            {
+                return ApiResponseHelper.InternalError<object>(this, "手机号保存失败，请稍后重试");
+            }
+
+            user.ConfirmPhoneNumber();
+            var updateResult = await _userManager.UpdateAsync(user);
+            if (!updateResult.Succeeded)
+            {
+                return ApiResponseHelper.InternalError<object>(this, "手机号保存失败，请稍后重试");
+            }
+
+            _logger.LogInformation("绑定手机号成功: UserId={UserId}, Mode={Mode}", user.Id, mode);
+            return ApiResponseHelper.Success<object>(this, new { phone = MaskPhone(targetPhone) }, "手机号已更新");
+        }
+
+        /// <summary>
+        /// 判断第三方空号能否被当前账号吸收。
+        /// 三条同时满足才允许：无手机号、非后台账号、用户名为系统自动生成前缀。
+        /// 有手机号的账号之间绝不互相吞并，避免一个微信号夺走他人账号。
+        /// </summary>
+        /// <param name="account">被占用的第三方账号</param>
+        /// <returns>可吸收返回 true</returns>
+        private async Task<bool> CanAbsorbSocialAccountAsync(OidcUser account)
+        {
+            if (!string.IsNullOrWhiteSpace(account.PhoneNumber)) return false;
+            if (account.IsBackendUser) return false;
+
+            var userName = account.UserName ?? string.Empty;
+            var isAutoGeneratedName = userName.StartsWith("wx_", StringComparison.OrdinalIgnoreCase)
+                                   || userName.StartsWith("dy_", StringComparison.OrdinalIgnoreCase)
+                                   || userName.StartsWith("al_", StringComparison.OrdinalIgnoreCase);
+            if (!isAutoGeneratedName) return false;
+
+            if (!account.IsAvailable()) return false;
+
+            var roles = await _userService.GetRolesAsync(account.Id);
+            return !roles.Any(r => string.Equals(r, "Admin", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(r, "SuperAdmin", StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>
+        /// 手机号脱敏：只保留末 4 位用于回显。
+        /// </summary>
+        /// <param name="phone">E.164 手机号</param>
+        /// <returns>形如 ****8000</returns>
+        private static string MaskPhone(string phone)
+        {
+            if (string.IsNullOrWhiteSpace(phone)) return string.Empty;
+            return phone.Length <= 4 ? phone : "****" + phone[^4..];
+        }
+
+        /// <summary>
+        /// 查询当前账号已绑定的第三方身份，供「账号与安全」展示绑定状态。
+        /// 只返回可登录的 openid 记录，unionid 辅助记录不展示。
+        /// </summary>
+        [HttpGet("me/logins")]
+        public async Task<ActionResult<ApiResponse<object>>> GetMyLogins()
+        {
+            var userId = GetCurrentUserId();
+            if (userId == null)
+            {
+                return ApiResponseHelper.Unauthorized<object>(this, "User not authenticated");
+            }
+
+            var user = await _userManager.FindByIdAsync(userId.Value.ToString());
+            if (user == null)
+            {
+                return ApiResponseHelper.NotFound<object>(this, "User not found");
+            }
+
+            var logins = await _userManager.GetLoginsAsync(user);
+            var items = logins
+                .Where(l => !l.LoginProvider.EndsWith(ExternalAuthDefaults.UnionIdSuffix, StringComparison.OrdinalIgnoreCase))
+                .Select(l => new
+                {
+                    provider = l.LoginProvider,
+                    displayName = GetLoginDisplayName(l.LoginProvider),
+                    boundAt = (DateTime?)null
+                })
+                .ToList();
+
+            return ApiResponseHelper.Success<object>(this, items);
+        }
+
+        /// <summary>
+        /// 第三方登录提供者键转展示名，未识别的按原始键返回。
+        /// </summary>
+        /// <param name="providerKey">UserLogins.LoginProvider 中的键</param>
+        private static string GetLoginDisplayName(string providerKey)
+        {
+            return providerKey.ToLowerInvariant() switch
+            {
+                "wechatminiprogram" => "微信",
+                "douyinminiprogram" => "抖音",
+                "alipay" => "支付宝",
+                "qq" => "QQ",
+                _ => providerKey
+            };
         }
 
         /// <summary>

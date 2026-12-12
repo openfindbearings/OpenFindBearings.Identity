@@ -3,12 +3,14 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using OpenFindBearings.Identity.Configuration;
 using OpenFindBearings.Identity.Constants;
 using OpenFindBearings.Identity.Data;
 using OpenFindBearings.Identity.Data.Repositories;
 using OpenFindBearings.Identity.Data.Repositories.Interfaces;
 using OpenFindBearings.Identity.Models.Entities;
 using OpenFindBearings.Identity.Services;
+using OpenFindBearings.Identity.Services.ExternalAuth;
 using OpenFindBearings.Identity.Services.Interfaces;
 using OpenIddict.Abstractions;
 using Quartz;
@@ -127,8 +129,9 @@ namespace OpenFindBearings.Identity.Extensions
                     options.AllowClientCredentialsFlow() // Enable the client credentials flow.
                            .AllowPasswordFlow()
                             .AllowCustomFlow("sms")
-                           //.AllowCustomFlow("wechat")
-                           //.AllowCustomFlow("alipay")
+                            // 第三方登录统一 grant：平台由 provider 参数区分（wechat-mini / douyin-mini）
+                            .AllowCustomFlow(GrantTypeConstants.Social)
+                            //.AllowCustomFlow("alipay")
                            .AllowAuthorizationCodeFlow()  // 授权码流程（Admin 登录用）
                            .AllowRefreshTokenFlow();
 
@@ -200,9 +203,10 @@ namespace OpenFindBearings.Identity.Extensions
         }
 
         /// <summary>
-        /// 添加应用自定义服务
+        /// 添加应用自定义服务。
+        /// 改动说明（第三方登录）：新增 configuration 参数，用于绑定 ExternalAuth 平台凭证配置。
         /// </summary>
-        public static IServiceCollection AddApplicationServices(this IServiceCollection services)
+        public static IServiceCollection AddApplicationServices(this IServiceCollection services, IConfiguration configuration)
         {
             services.AddHttpContextAccessor();
             services.AddScoped<ITenantResolver, TenantResolver>();
@@ -218,6 +222,18 @@ namespace OpenFindBearings.Identity.Extensions
             services.AddScoped<ITenantService, TenantService>();
             // 令牌吊销服务：改密/禁用/注销即时失效 + 移动端单设备互踢
             services.AddScoped<ITokenRevocationService, TokenRevocationService>();
+
+            // 第三方登录：外部平台只负责身份认证，本地账号与令牌仍由本服务签发
+            services.Configure<ExternalAuthOptions>(configuration.GetSection(ExternalAuthOptions.SectionName));
+            services.AddHttpClient(ExternalAuthDefaults.HttpClientName, client =>
+            {
+                // 外部平台接口超时收紧，避免登录请求被上游拖死
+                client.Timeout = TimeSpan.FromSeconds(10);
+            });
+            services.AddScoped<IExternalAuthProvider, WeChatMiniProgramProvider>();
+            services.AddScoped<IExternalAuthProvider, DouyinMiniProgramProvider>();
+            services.AddScoped<ExternalAuthProviderFactory>();
+
 
             // 注册 Repositories
             services.AddScoped<IAuditLogRepository, AuditLogRepository>();
