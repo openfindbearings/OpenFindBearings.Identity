@@ -20,3 +20,7 @@ data:
   # 功能开关不进 Secret。接入真实短信通道时删除这两键即可回到随机码。
   Sms__DevMode: "true"
   Sms__DevFixedCode: "123456"
+  # 微信小程序第三方登录（2026-12-12）：AppId 为公开标识放 ConfigMap，
+  #   AppSecret 只放 Secret；两项未齐或 Enabled=false 时登录返回 provider_not_configured
+  ExternalAuth__WeChat__AppId: "<your-wechat-appid>"
+  ExternalAuth__WeChat__Enabled: "true"
