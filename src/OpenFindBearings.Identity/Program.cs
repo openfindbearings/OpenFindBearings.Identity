@@ -35,7 +35,7 @@ builder.Services.AddIdentityService();
 builder.Services.AddOpenIddictService(builder.Configuration, builder.Environment.IsDevelopment());
 
 // 5. 应用服务
-builder.Services.AddApplicationServices();
+builder.Services.AddApplicationServices(builder.Configuration);
 builder.Services.AddCorsService(builder.Configuration);
 builder.Services.AddHealthChecksService();
 

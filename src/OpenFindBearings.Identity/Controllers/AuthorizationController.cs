@@ -6,7 +6,9 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Configuration;
 using Microsoft.IdentityModel.Tokens;
 using OpenFindBearings.Identity.Constants;
+using OpenFindBearings.Identity.Extensions;
 using OpenFindBearings.Identity.Models.Entities;
+using OpenFindBearings.Identity.Services.ExternalAuth;
 using OpenFindBearings.Identity.Services.Interfaces;
 using OpenIddict.Abstractions;
 using OpenIddict.Server.AspNetCore;
@@ -30,6 +32,7 @@ namespace OpenFindBearings.Identity.Controllers
         private readonly IConfiguration _configuration;
         private readonly IOpenIddictApplicationManager _applicationManager;
         private readonly ITokenRevocationService _tokenRevocation;
+        private readonly ExternalAuthProviderFactory _externalAuthFactory;
         private readonly ILogger<AuthorizationController> _logger;
 
         public AuthorizationController(
@@ -43,6 +46,7 @@ namespace OpenFindBearings.Identity.Controllers
             IConfiguration configuration,
             IOpenIddictApplicationManager applicationManager,
             ITokenRevocationService tokenRevocation,
+            ExternalAuthProviderFactory externalAuthFactory,
             ILogger<AuthorizationController> logger)
         {
             _userService = userService;
@@ -55,6 +59,7 @@ namespace OpenFindBearings.Identity.Controllers
             _configuration = configuration;
             _applicationManager = applicationManager;
             _tokenRevocation = tokenRevocation;
+            _externalAuthFactory = externalAuthFactory;
             _logger = logger;
         }
 
@@ -78,6 +83,7 @@ namespace OpenFindBearings.Identity.Controllers
                 GrantTypeConstants.Password => await HandlePasswordAsync(request),
                 GrantTypeConstants.RefreshToken => await HandleRefreshTokenAsync(request),
                 GrantTypeConstants.Sms => await HandleSmsCodeAsync(request),
+                GrantTypeConstants.Social => await HandleSocialAsync(request),
                 GrantTypeConstants.WeChat => await HandleWeChatAsync(request),
                 GrantTypeConstants.QQ => await HandleQQAsync(request),
                 GrantTypeConstants.Biometric => await HandleBiometricAsync(request),
@@ -938,6 +944,215 @@ namespace OpenFindBearings.Identity.Controllers
             await _tokenRevocation.RevokeRefreshTokensForClientAsync(user.Sub, request.ClientId);
 
             return SignIn(new ClaimsPrincipal(identity), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+        }
+
+        /// <summary>
+        /// 第三方登录（grant_type=social）：用小程序 code 换平台 openid，再按绑定关系定位本地账号。
+        /// 未绑定返回 bind_required，前端引导先用验证码登录、登录成功后调绑定接口；
+        /// 平台凭证未配置返回 provider_not_configured，前端提示暂未开通。
+        /// </summary>
+        private async Task<IActionResult> HandleSocialAsync(OpenIddictRequest request)
+        {
+            // 验证客户端与 scope 属于当前租户，与短信登录一致
+            var socialClientCheck = await ValidateClientTenantAsync(request);
+            if (socialClientCheck != null) return socialClientCheck;
+
+            var socialScopeCheck = await ValidateScopesTenantAsync(request);
+            if (socialScopeCheck != null) return socialScopeCheck;
+
+            var providerKey = request.GetParameter("provider")?.ToString();
+            var code = request.GetParameter("code")?.ToString();
+            if (string.IsNullOrEmpty(providerKey) || string.IsNullOrEmpty(code))
+            {
+                _logger.LogWarning("第三方登录: 缺少 provider 或 code");
+                return InvalidGrant("Missing provider or code.");
+            }
+
+            IExternalAuthProvider provider;
+            try
+            {
+                provider = _externalAuthFactory.Resolve(providerKey);
+            }
+            catch (ExternalAuthException ex)
+            {
+                _logger.LogWarning("第三方登录: {Message}", ex.Message);
+                return InvalidGrant("unsupported_provider");
+            }
+
+            if (!provider.IsConfigured)
+            {
+                _logger.LogWarning("第三方登录: 平台 {Provider} 未配置凭证", providerKey);
+                return InvalidGrant("provider_not_configured");
+            }
+
+            ExternalIdentity externalIdentity;
+            try
+            {
+                externalIdentity = await provider.ExchangeCodeAsync(code, HttpContext.RequestAborted);
+            }
+            catch (ExternalAuthException ex)
+            {
+                _logger.LogWarning("第三方登录: 换取 openid 失败 Error={Error} Message={Message}", ex.Error, ex.Message);
+                return InvalidGrant(ex.Error == ExternalAuthError.InvalidCode ? "invalid_social_code" : "social_upstream_error");
+            }
+
+            var loginProvider = provider.ProviderType.ToLowerString();
+            var user = await _userManager.FindByLoginAsync(loginProvider, externalIdentity.OpenId);
+
+            // unionid 兜底：用户在同主体的其他小程序/公众号绑定过，仍视为同一个人
+            if (user == null && !string.IsNullOrEmpty(externalIdentity.UnionId))
+            {
+                user = await _userManager.FindByLoginAsync(
+                    loginProvider + ExternalAuthDefaults.UnionIdSuffix, externalIdentity.UnionId);
+            }
+
+            if (user == null)
+            {
+                // 改动说明（2026-12-12 静默建号）：个人主体小程序拿不到手机号，要求先绑号才能登录等于堵死入口。
+                // 这里按第三方身份直接建「微信空号」，进首页后由用户在个人中心补绑手机号；
+                // 空号只能用本平台登录，不能发布寻货/评价/入驻等主业务（API 侧门控）。
+                var socialTenant = await _tenantResolver.ResolveAsync();
+                if (socialTenant.TenantId == null)
+                {
+                    _logger.LogWarning("第三方登录: 缺少租户信息 Provider={Provider}", loginProvider);
+                    return InvalidGrant("missing_tenant");
+                }
+
+                user = await CreateSocialAccountAsync(provider, externalIdentity, socialTenant.TenantId.Value, loginProvider);
+                if (user == null)
+                {
+                    return Forbid(new AuthenticationProperties(new Dictionary<string, string?>
+                    {
+                        [OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.ServerError,
+                        [OpenIddictServerAspNetCoreConstants.Properties.ErrorDescription] = "Failed to create user."
+                    }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+                }
+            }
+
+            if (!await _userService.CheckCanLoginAsync(user.Id))
+            {
+                _logger.LogWarning("第三方登录: 用户无法登录 UserId={UserId}", user.Id);
+                return InvalidGrant("The account is not available.");
+            }
+
+            // 与短信登录一致的渠道隔离：后台账号不能从移动端登录
+            if (await IsStaffAccountAsync(user.Id) && IsMobileClient(request))
+            {
+                _logger.LogWarning("第三方登录: 后台账号尝试通过移动端登录，已拒绝 UserId={UserId}", user.Id);
+                return InvalidGrant("The account is not available.");
+            }
+
+            await _userService.RecordLoginSuccessAsync(user.Id, HttpContext.Connection.RemoteIpAddress?.ToString());
+
+            // 与密码/短信登录一致的声明集合，保证下游鉴权行为不因登录方式不同而变化
+            var identity = new ClaimsIdentity(
+                authenticationType: TokenValidationParameters.DefaultAuthenticationType,
+                nameType: Claims.Name,
+                roleType: Claims.Role);
+
+            identity.SetClaim(Claims.Subject, user.Sub);
+            if (!string.IsNullOrEmpty(user.PhoneNumber))
+                identity.SetClaim("phone_number", user.PhoneNumber);
+            identity.SetClaim(Claims.Name, user.Name ?? user.UserName);
+            identity.SetClaim(Claims.PreferredUsername, user.UserName);
+            identity.SetClaim("tenant_id", user.TenantId?.ToString() ?? "");
+
+            var socialDeviceId = request.GetParameter("device_id")?.ToString();
+            if (!string.IsNullOrEmpty(socialDeviceId))
+                identity.SetClaim("device_id", socialDeviceId);
+
+            foreach (var role in await _userService.GetRolesAsync(user.Id))
+            {
+                identity.SetClaim(Claims.Role, role);
+            }
+
+            var socialScopes = request.GetScopes().ToList();
+            identity.SetScopes(socialScopes);
+            identity.SetResources(await GetScopeResourcesAsync(socialScopes));
+            identity.SetDestinations(GetDestinations);
+
+            _logger.LogInformation("第三方登录成功: Provider={Provider}, UserId={UserId}", loginProvider, user.Id);
+
+            // 与短信登录一致的移动端单设备互踢
+            await _tokenRevocation.RevokeRefreshTokensForClientAsync(user.Sub, request.ClientId);
+
+            return SignIn(new ClaimsPrincipal(identity), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+        }
+
+        /// <summary>
+        /// 第三方静默建号：创建无手机号账号并绑定当前平台身份。
+        /// 用户名按平台前缀 + openid 前 12 位生成，极端撞名时追加随机后缀重试一次。
+        /// </summary>
+        /// <param name="provider">外部身份提供者，用于取平台键</param>
+        /// <param name="externalIdentity">平台返回的 openid 与 unionid</param>
+        /// <param name="tenantId">账号所属租户</param>
+        /// <param name="loginProvider">写入 UserLogins 的登录提供者键</param>
+        /// <returns>创建成功的账号；失败返回 null 由调用方转 500</returns>
+        private async Task<OidcUser?> CreateSocialAccountAsync(
+            IExternalAuthProvider provider,
+            ExternalIdentity externalIdentity,
+            Guid tenantId,
+            string loginProvider)
+        {
+            var baseName = BuildSocialUserName(provider.Key, externalIdentity.OpenId);
+            var user = OidcUser.Create(
+                userName: baseName,
+                email: null,
+                tenantId: tenantId,
+                phoneNumber: null,
+                name: null);
+
+            var createResult = await _userManager.CreateAsync(user);
+            if (!createResult.Succeeded && createResult.Errors.Any(e => e.Code == "DuplicateUserName"))
+            {
+                // openid 前 12 位撞名概率极低，命中时追加随机后缀保证唯一
+                user = OidcUser.Create(
+                    userName: baseName + "_" + Guid.NewGuid().ToString("N")[..4],
+                    email: null,
+                    tenantId: tenantId,
+                    phoneNumber: null,
+                    name: null);
+                createResult = await _userManager.CreateAsync(user);
+            }
+
+            if (!createResult.Succeeded)
+            {
+                var errors = string.Join(", ", createResult.Errors.Select(e => e.Description));
+                _logger.LogError("第三方登录: 静默建号失败 Provider={Provider}, Errors={Errors}", loginProvider, errors);
+                return null;
+            }
+
+            await _userManager.AddLoginAsync(user, new UserLoginInfo(loginProvider, externalIdentity.OpenId, loginProvider));
+
+            if (!string.IsNullOrEmpty(externalIdentity.UnionId))
+            {
+                var unionProviderKey = loginProvider + ExternalAuthDefaults.UnionIdSuffix;
+                await _userManager.AddLoginAsync(
+                    user, new UserLoginInfo(unionProviderKey, externalIdentity.UnionId, unionProviderKey));
+            }
+
+            _logger.LogInformation("第三方登录: 静默建号成功 Provider={Provider}, UserId={UserId}", loginProvider, user.Id);
+            return user;
+        }
+
+        /// <summary>
+        /// 生成第三方自动账号的用户名：平台前缀 + openid 前 12 位。
+        /// 前缀是合并逻辑识别「系统自动建的空号」的依据，不可随意改动。
+        /// </summary>
+        /// <param name="providerKey">平台键，如 wechat-mini</param>
+        /// <param name="openId">平台内的 openid</param>
+        /// <returns>形如 wx_abcdef123456 的用户名</returns>
+        private static string BuildSocialUserName(string providerKey, string openId)
+        {
+            var prefix = providerKey switch
+            {
+                "wechat-mini" => "wx_",
+                "douyin-mini" => "dy_",
+                "alipay-mini" => "al_",
+                _ => "soc_"
+            };
+            var suffix = openId.Length > 12 ? openId[..12] : openId;
+            return prefix + suffix;
         }
 
         private async Task<IActionResult> HandleWeChatAsync(OpenIddictRequest request)

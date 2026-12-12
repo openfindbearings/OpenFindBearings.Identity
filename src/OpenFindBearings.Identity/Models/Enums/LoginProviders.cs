@@ -52,6 +52,11 @@
         Biometric = 107,
 
         /// <summary>
+        /// 抖音小程序登录
+        /// </summary>
+        DouyinMiniProgram = 108,
+
+        /// <summary>
         /// 刷新令牌
         /// </summary>
         RefreshToken = 200,
