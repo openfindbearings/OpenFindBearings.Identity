@@ -580,6 +580,10 @@ namespace OpenFindBearings.Identity.Data
                     Permissions.GrantTypes.Password,
                     Permissions.GrantTypes.RefreshToken,
                     Permissions.Prefixes.GrantType + "sms",
+                    // 改动说明（2026-12-12 第三方登录）：小程序静默登录走自定义 social grant，
+                    // 客户端须具 gt:social 权限，否则 /connect/token 返回
+                    // "This client application is not allowed to use the specified grant type."
+                    Permissions.Prefixes.GrantType + GrantTypeConstants.Social,
                     Permissions.Scopes.Profile,
                     Permissions.Scopes.Email,
                     Permissions.Scopes.Roles,
@@ -658,7 +662,14 @@ namespace OpenFindBearings.Identity.Data
             // 改动说明：补丁项追加 scp:offline_access——老库 mobile-client 建时没有该权限，
             // 没有它 password grant 不签 refresh_token，移动端冷启动丢登录态；发布即自愈。
             await EnsureClientPermissionsAsync(context, logger, "mobile-client",
-                new[] { Permissions.Endpoints.Revocation, Permissions.Prefixes.Scope + "offline_access" });
+                new[]
+                {
+                    Permissions.Endpoints.Revocation,
+                    Permissions.Prefixes.Scope + "offline_access",
+                    // 改动说明（2026-12-12 第三方登录）：老库 mobile-client 没有 gt:social，
+                    // 补丁补齐后小程序静默登录才能签发令牌（CreateIfNotExists 只建不改）
+                    Permissions.Prefixes.GrantType + GrantTypeConstants.Social
+                });
 
             // 幂等补丁：admin_client 需允许 offline_access（签发 refresh_token 的前提）。老库 CreateIfNotExists 只建不改，
             // 故对已存在的 admin_client 追加 scp:offline_access，发布即生效、免手工 SQL。
