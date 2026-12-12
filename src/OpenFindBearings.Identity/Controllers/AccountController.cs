@@ -37,13 +37,18 @@ namespace OpenFindBearings.Identity.Controllers
         private readonly UserManager<OidcUser> _userManager;
         private readonly ExternalAuthProviderFactory _externalAuthProviderFactory;
 
+        // 改动说明（2026-12-12 换绑手机号）：换绑后需吊销该账号刷新令牌，
+        // 避免旧 token 的 phone_number claim 继续被业务侧回填成旧号
+        private readonly ITokenRevocationService _tokenRevocation;
+
         public AccountController(
             IUserService userService,
             ApplicationDbContext context,
             ILogger<AccountController> logger,
             ISmsCodeService smsCodeService,
             UserManager<OidcUser> userManager,
-            ExternalAuthProviderFactory externalAuthProviderFactory)
+            ExternalAuthProviderFactory externalAuthProviderFactory,
+            ITokenRevocationService tokenRevocation)
         {
             _userService = userService;
             _context = context;
@@ -51,6 +56,7 @@ namespace OpenFindBearings.Identity.Controllers
             _smsCodeService = smsCodeService;
             _userManager = userManager;
             _externalAuthProviderFactory = externalAuthProviderFactory;
+            _tokenRevocation = tokenRevocation;
         }
 
         #region ========== 公开接口（无需认证）==========
@@ -537,6 +543,12 @@ namespace OpenFindBearings.Identity.Controllers
             }
 
             _logger.LogInformation("绑定手机号成功: UserId={UserId}, Mode={Mode}", user.Id, mode);
+
+            // 改动说明（2026-12-12）：换绑后旧 access token 的 phone_number claim 仍是旧号，
+            // 业务中间件每次请求会按 claim 回填 User.Mobile，导致号码回退。
+            // 吊销该账号全部刷新令牌，前端据此清本地凭证并重新登录拿新 claim。
+            await _tokenRevocation.RevokeAllRefreshTokensAsync(user.Sub, HttpContext.RequestAborted);
+
             return ApiResponseHelper.Success<object>(this, new { phone = MaskPhone(targetPhone) }, "手机号已更新");
         }
 

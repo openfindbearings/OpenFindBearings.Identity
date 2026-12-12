@@ -14,8 +14,10 @@ namespace OpenFindBearings.Identity.Services
     /// </summary>
     public class TokenRevocationService : ITokenRevocationService
     {
-        // OpenIddict 存储令牌类型/状态的固定字面量（其常量类未公开对应成员，故用与库内一致的字符串值）
-        private const string RefreshTokenType = "refresh_token";
+        // OpenIddict 5.x 在 Tokens 表存的是完整 URN，不是短名——
+        // 原实现写 "refresh_token" 永远匹配不到（吊销一直静默失效），
+        // 2026-12-12 本机联调发现并纠正为 URN 常量。
+        private const string RefreshTokenType = "urn:ietf:params:oauth:token-type:refresh_token";
         private const string RevokedStatus = "revoked";
 
         private readonly ApplicationDbContext _db;
