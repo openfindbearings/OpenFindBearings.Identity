@@ -124,6 +124,87 @@ namespace OpenFindBearings.Identity.Data.Repositories
             return true;
         }
 
+        /// <summary>
+        /// 校验验证码正确性但不标记使用（2026-12-14 账号合并）。
+        /// 号码已被其他占用时绑定请求会返回冲突，客户端随后用同一条验证码登录占用账号，
+        /// 因此预校验成功后不消费；签名与失败计数口径与 ValidateAndConsumeAsync 一致。
+        /// </summary>
+        public async Task<bool> PeekValidateAsync(string phoneNumber, string code, string type, CancellationToken cancellationToken = default)
+        {
+            var smsCode = await _context.SmsCodes
+                .Where(x => x.PhoneNumber == phoneNumber
+                    && x.Type == type
+                    && x.IsActive)
+                .OrderByDescending(x => x.CreatedAt)
+                .FirstOrDefaultAsync(cancellationToken);
+
+            if (smsCode == null)
+            {
+                return false;
+            }
+
+            // 猜满次数同样作废，预校验不能绕过尝试上限
+            if (smsCode.IsExceedMaxAttempts())
+            {
+                smsCode.SoftDelete();
+                await _context.SaveChangesAsync(cancellationToken);
+                return false;
+            }
+
+            // 过期/已用/码不匹配：累计一次失败尝试（与消费式校验同口径）
+            if (!smsCode.IsValid() || smsCode.Code != code)
+            {
+                smsCode.IncrementAttempt();
+                await _context.SaveChangesAsync(cancellationToken);
+                return false;
+            }
+
+            // 正确：不 MarkUsed，保留验证码给后续切号登录使用
+            return true;
+        }
+
+        /// <summary>
+        /// 克隆验证码为另一类型（2026-12-14 账号合并）。
+        /// 号码被占用且需切号合并时，同一串验证码要同时能作绑定凭据与登录凭据；
+        /// 复制一条新类型的记录（沿用来源过期时间），原记录保持不变，用户取消合并后仍可继续绑定。
+        /// 同一类型同码已有有效记录时不重复插入。
+        /// </summary>
+        public async Task<bool> CloneAsTypeAsync(string phoneNumber, string code, string fromType, string toType, CancellationToken cancellationToken = default)
+        {
+            var source = await _context.SmsCodes
+                .AsNoTracking()
+                .Where(x => x.PhoneNumber == phoneNumber
+                    && x.Type == fromType
+                    && x.Code == code
+                    && x.IsActive
+                    && !x.IsUsed
+                    && x.ExpiresAt > DateTimeOffset.UtcNow)
+                .OrderByDescending(x => x.CreatedAt)
+                .FirstOrDefaultAsync(cancellationToken);
+
+            if (source == null)
+            {
+                return false;
+            }
+
+            var alreadyExists = await _context.SmsCodes
+                .AnyAsync(x => x.PhoneNumber == phoneNumber
+                    && x.Type == toType
+                    && x.Code == code
+                    && x.IsActive
+                    && !x.IsUsed
+                    && x.ExpiresAt > DateTimeOffset.UtcNow, cancellationToken);
+
+            if (!alreadyExists)
+            {
+                var clone = SmsCode.CreateWithExpiry(phoneNumber, code, toType, source.ExpiresAt);
+                await _context.SmsCodes.AddAsync(clone, cancellationToken);
+                await _context.SaveChangesAsync(cancellationToken);
+            }
+
+            return true;
+        }
+
         public async Task InvalidateAllCodesAsync(string phoneNumber, string type, CancellationToken cancellationToken = default)
         {
             var codes = await _context.SmsCodes

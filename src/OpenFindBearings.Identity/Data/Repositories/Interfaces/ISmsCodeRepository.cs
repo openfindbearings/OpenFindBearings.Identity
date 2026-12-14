@@ -50,6 +50,21 @@ namespace OpenFindBearings.Identity.Data.Repositories.Interfaces
         Task<bool> ValidateAndConsumeAsync(string phoneNumber, string code, string type, CancellationToken cancellationToken = default);
 
         /// <summary>
+        /// 校验验证码但不消费（2026-12-14 账号合并）。
+        /// 用于绑定手机号前的占用检查：号码被其他账号占用时按原逻辑返回冲突，
+        /// 此时验证码不能作废，后续切号登录还要用同一条验证码。
+        /// 校验失败仍累计尝试次数并受最大次数限制，防爆破口粮不因多一次预校验而放宽。
+        /// </summary>
+        Task<bool> PeekValidateAsync(string phoneNumber, string code, string type, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// 克隆验证码为另一类型（2026-12-14 账号合并）。
+        /// 号码占用需切号合并时，同一串验证码要同时充当绑定凭据与登录凭据，
+        /// 复制一条新类型记录，原记录保持不变。
+        /// </summary>
+        Task<bool> CloneAsTypeAsync(string phoneNumber, string code, string fromType, string toType, CancellationToken cancellationToken = default);
+
+        /// <summary>
         /// 使手机号所有未使用的验证码失效
         /// </summary>
         Task InvalidateAllCodesAsync(string phoneNumber, string type, CancellationToken cancellationToken = default);

@@ -84,6 +84,18 @@ namespace OpenFindBearings.Identity.Services
         }
 
         /// <inheritdoc/>
+        public async Task<bool> PeekValidateAsync(string phoneNumber, string code, string type, CancellationToken ct = default)
+        {
+            return await _smsCodeRepo.PeekValidateAsync(phoneNumber, code, type, ct);
+        }
+
+        /// <inheritdoc/>
+        public async Task<bool> CloneAsTypeAsync(string phoneNumber, string code, string fromType, string toType, CancellationToken ct = default)
+        {
+            return await _smsCodeRepo.CloneAsTypeAsync(phoneNumber, code, fromType, toType, ct);
+        }
+
+        /// <inheritdoc/>
         public async Task<bool> CanSendAsync(string phoneNumber, string type, CancellationToken ct = default)
         {
             var lastSendTime = await _smsCodeRepo.GetLastSendTimeAsync(phoneNumber, type, ct);
