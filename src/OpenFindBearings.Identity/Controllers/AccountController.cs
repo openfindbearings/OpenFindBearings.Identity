@@ -41,6 +41,12 @@ namespace OpenFindBearings.Identity.Controllers
         // 避免旧 token 的 phone_number claim 继续被业务侧回填成旧号
         private readonly ITokenRevocationService _tokenRevocation;
 
+        /// <summary>
+        /// 绑定手机号发现号码已被其他账号占用、且当前账号是第三方空号可吸收时返回的错误码。
+        /// 客户端收到后弹确认框，用同一条验证码登录占用账号并补绑第三方身份完成合并。
+        /// </summary>
+        private const string PhoneOccupiedCanMergeCode = "PHONE_OCCUPIED_CAN_MERGE";
+
         public AccountController(
             IUserService userService,
             ApplicationDbContext context,
@@ -375,6 +381,12 @@ namespace OpenFindBearings.Identity.Controllers
                 occupied.SoftDelete();
                 await _userManager.UpdateAsync(occupied);
 
+                // 改动说明（2026-12-14 账号合并）：空号被吸收后必须立即吊销它的刷新令牌。
+                // 原实现只软删账号，空号客户端手里的 refresh token 仍可续命 30 天，
+                // 续命后能在已合并账号上继续签到/收藏，产生永远迁不走的新数据（僵尸可写账号）。
+                // 访问令牌为自包含 JWT 不可吊销，由业务侧 UserContextMiddleware 拦 IsMerged 兜住。
+                await _tokenRevocation.RevokeAllRefreshTokensAsync(occupied.Sub, HttpContext.RequestAborted);
+
                 mergedAuthUserId = occupied.Sub;
                 _logger.LogInformation("绑定第三方账号: 已吸收空号 From={FromUserId} To={ToUserId}",
                     occupied.Id, bindUser.Id);
@@ -511,8 +523,10 @@ namespace OpenFindBearings.Identity.Controllers
                 }
             }
 
-            // 新号验证码校验（证明新号在手）
-            var newCodeValid = await _smsCodeService.ValidateAsync(
+            // 新号验证码校验（证明新号在手）。
+            // 改动说明（2026-12-14 账号合并）：改用不消费的预校验，因为号码可能已被其他账号占用，
+            // 该场景下客户端要用同一条验证码切换到占用账号并合并数据，此处若直接作废就断链。
+            var newCodeValid = await _smsCodeService.PeekValidateAsync(
                 targetPhone, targetCode, SmsCodeTypeConstants.Bind);
             if (!newCodeValid)
             {
@@ -525,8 +539,37 @@ namespace OpenFindBearings.Identity.Controllers
                 : await _userService.GetByPhoneNumberAsync(targetPhone);
             if (occupied != null && occupied.Id != user.Id)
             {
+                // 改动说明（2026-12-14 账号合并）：当前账号是第三方静默空号时返回专用 code，
+                // 客户端据此弹确认框、用同一条验证码登录占用账号并补绑第三方身份完成合并；
+                // 验证码在本分支保持未消费。非空号（有手机号或后台账号）仍按原冲突处理，绝不自动吞并。
+                if (await CanAbsorbSocialAccountAsync(user))
+                {
+                    // 改动说明（2026-12-14 账号合并）：登录与绑定使用不同 type 的验证码，
+                    // 这里把同一串码克隆成登录类型，客户端切号登录时不必再收一条短信；
+                    // 原 bind 码保留，用户取消合并后仍可继续绑定
+                    await _smsCodeService.CloneAsTypeAsync(
+                        targetPhone, targetCode, SmsCodeTypeConstants.Bind, SmsCodeTypeConstants.Login);
+
+                    _logger.LogInformation("绑定手机号: 号码已被占用，当前账号可合并 UserId={UserId}", user.Id);
+                    return StatusCode(StatusCodes.Status409Conflict, new
+                    {
+                        success = false,
+                        code = PhoneOccupiedCanMergeCode,
+                        message = "该手机号已有账号，绑定后将合并为同一账号"
+                    });
+                }
+
                 _logger.LogWarning("绑定手机号: 号码已被其他账号占用 UserId={UserId}", user.Id);
                 return ApiResponseHelper.Conflict<object>(this, "该手机号已被其他账号使用，请退出后用手机号验证码登录");
+            }
+
+            // 改动说明（2026-12-14）：号码可用，正式消费验证码。预校验与实际消费之间若有并发请求，
+            // 以消费结果为准，失败按验证码无效处理
+            var newCodeConsumed = await _smsCodeService.ValidateAsync(
+                targetPhone, targetCode, SmsCodeTypeConstants.Bind);
+            if (!newCodeConsumed)
+            {
+                return ApiResponseHelper.BadRequest<object>(this, "验证码无效或已过期");
             }
 
             var setResult = await _userManager.SetPhoneNumberAsync(user, targetPhone);
